@@ -1,16 +1,21 @@
 import { CheckinConfig } from '../core/config';
 import { errorMessage } from '../core/errors';
-import { asInt, asNumber } from '../core/format';
+import { asNumber } from '../core/format';
 import type { HttpClient } from '../core/http';
-import type { JsonObject, OperationResult } from '../core/types';
+import { isRecord, type JsonObject, type OperationResult } from '../core/types';
 import {
+  activityTimestampMs,
   cnWallTimeMs,
   cnWeekday,
+  cnWeekdayChinese,
   formatCnDateTime,
+  sleepCountdown,
+  validateSeckillTiming,
+  type SeckillTiming,
 } from '../core/time';
-import { parseUrl } from '../core/url';
+import { appendQuery } from '../core/url';
+import { activityId, activityList, activityResponse, isActivityRejection } from './activity-response';
 import type { ServiceContext } from './context';
-import { parseAtTime } from './seckill';
 import { BASE, apiHeaders, assertSafeUrl, exchangeSession } from './cmcc';
 
 export const WED_ACT_URL =
@@ -42,35 +47,62 @@ export const MANUAL_SKIP: Record<string, string> = {
 export const SEK_STOP_CODES = new Set(['160002']);
 export const SEK_SUCCESS_CODE = '0';
 
+class WedApiError extends Error {
+  constructor(path: string, readonly code: string, msg: string) {
+    super(`${path} 失败: ${code} ${msg}`.trim());
+  }
+}
+
+async function wedData(
+  client: HttpClient,
+  referer: string,
+  path: string,
+  payload?: JsonObject,
+): Promise<unknown> {
+  const response = await client.post(`${API_WED}/${path}`, {
+    json: payload || {},
+    headers: apiHeaders(referer),
+    timeoutMs: 30000,
+  });
+  const resp = activityResponse(response, path);
+  if (typeof resp.code !== 'string' && typeof resp.code !== 'number') {
+    throw new Error(`${path} 响应缺少有效状态码`);
+  }
+  if (String(resp.code) !== '0') {
+    throw new WedApiError(path, String(resp.code), String(resp.msg ?? ''));
+  }
+  return resp.data;
+}
+
 export async function wedApi(
   client: HttpClient,
   referer: string,
   path: string,
   payload?: JsonObject,
 ): Promise<JsonObject> {
-  const response = await client.post(`${API_WED}/${path}`, {
-    json: payload || {},
-    headers: apiHeaders(referer),
-    timeoutMs: 30000,
-  });
-  response.raiseForStatus();
-  const resp = response.json<JsonObject>();
-  if (resp.code !== '0') {
-    throw new Error(`${path} 失败: ${resp.code} ${resp.msg || ''}`);
-  }
-  return (resp.data || {}) as JsonObject;
+  const data = await wedData(client, referer, path, payload) ?? {};
+  if (!isRecord(data)) throw new Error(`${path} 响应数据格式异常`);
+  return data;
+}
+
+async function taskList(client: HttpClient, referer: string): Promise<JsonObject[]> {
+  const data = await wedData(client, referer, 'taskList');
+  return activityList(data ?? [], '周三充值日任务');
 }
 
 export function puzzleComplete(pieces: JsonObject | undefined): boolean {
-  if (!pieces || !Object.keys(pieces).length) return false;
-  return Object.keys(pieces).every((key) => {
-    const text = String(pieces[key] ?? '');
+  if (!isRecord(pieces)) return false;
+  const counts = Object.values(pieces);
+  return counts.length > 0 && counts.every((value) => {
+    const text = String(value ?? '');
     return /^\d+$/.test(text) && Number(text) >= 1;
   });
 }
 
-export function puzzleLines(state: JsonObject): string[] {
-  const pictures = state.pictureList || {};
+type PuzzleState = { pictureList: Record<string, JsonObject> };
+
+export function puzzleLines(state: PuzzleState): string[] {
+  const pictures = state.pictureList;
   const lines: string[] = [];
   for (const index of Object.keys(pictures).sort((a, b) => Number(a) - Number(b))) {
     const pieces = pictures[index] || {};
@@ -89,9 +121,9 @@ export function puzzleLines(state: JsonObject): string[] {
 }
 
 export function quotaLeft(task: JsonObject): number | null {
-  const required = task.requireTimes;
-  const completed = Number(task.completedTimes || 0);
-  if (typeof required === 'number' && required > 0) {
+  const required = asNumber(task.requireTimes);
+  const completed = asNumber(task.completedTimes);
+  if (Number.isSafeInteger(required) && required > 0) {
     return Math.max(0, required - completed);
   }
   return null;
@@ -106,8 +138,8 @@ export function taskLines(tasks: JsonObject[]): string[] {
     const tid = String(task.taskId || '');
     const title = task.title || tid;
     const left = quotaLeft(task);
-    const done = task.status === 2 || left === 0;
-    const add = task.addDrawTimes;
+    const done = String(task.status) === '2' || left === 0;
+    const add = task.addDrawTimes ?? '?';
     const quota =
       left !== null
         ? `，月度${task.completedTimes || 0}/${task.requireTimes}`
@@ -130,7 +162,9 @@ export async function openHandshakeWed(
   jtToken: string,
 ): Promise<boolean> {
   const log = ctx.logger.child('cmcc_wed');
-  const separator = jump.includes('?') ? '&' : '?';
+  if (!jump) return false;
+  assertSafeUrl(jump, ['wx.10086.cn']);
+  const entry = appendQuery(jump, { jtToken });
   let client: HttpClient | undefined;
   let referer = '';
   let lastError: unknown;
@@ -139,12 +173,13 @@ export async function openHandshakeWed(
     try {
       const exchanged = await exchangeSession(
         ctx,
-        cfg.withActUrl(`${jump}${separator}jtToken=${jtToken}`),
+        cfg.withActUrl(entry),
       );
       client = exchanged.client;
       referer = exchanged.referer;
       break;
     } catch (error) {
+      if (ctx.loginDead.message || isActivityRejection(error)) throw error;
       lastError = error;
     }
   }
@@ -157,7 +192,11 @@ export async function openHandshakeWed(
       'https://wx.10086.cn/hlwyxhdhub/api/open/_pub/task/getOneTaskInfo',
       { json: { jtToken }, headers: apiHeaders(referer), timeoutMs: 30000 },
     );
-    const detail = response.json<JsonObject>().data || {};
+    const payload = activityResponse(response, 'getOneTaskInfo');
+    if (payload.code != null && payload.code !== 'SUCCESS' && String(payload.code) !== '0') {
+      throw new Error('获取周三任务凭证失败');
+    }
+    const detail = isRecord(payload.data) ? payload.data : {};
     return { token: String(detail.cToken || ''), data: detail };
   };
   let current = await getToken();
@@ -169,15 +208,19 @@ export async function openHandshakeWed(
     'https://wx.10086.cn/hlwyxhdhub/api/open/_pub/task/openFinish',
     { json: { cToken: current.token }, headers: apiHeaders(referer), timeoutMs: 30000 },
   );
-  if (finish.json<JsonObject>().code === 'SUCCESS') return true;
+  if (activityResponse(finish, 'openFinish').code === 'SUCCESS') return true;
   current = await getToken();
   if (!current.token) return false;
-  await ctx.runtime.sleep((asInt(current.data.scanTime || 5) + 1) * 1000);
+  const scanTime = asNumber(current.data.scanTime || 5, Number.NaN);
+  if (!Number.isSafeInteger(scanTime) || scanTime < 0 || (scanTime + 1) * 1000 > 0x7fffffff) {
+    throw new Error('任务停留时长无效');
+  }
+  await ctx.runtime.sleep((scanTime + 1) * 1000);
   finish = await client.post(
     'https://wx.10086.cn/hlwyxhdhub/api/open/_pub/task/openFinish',
     { json: { cToken: current.token }, headers: apiHeaders(referer), timeoutMs: 30000 },
   );
-  return finish.json<JsonObject>().code === 'SUCCESS';
+  return activityResponse(finish, 'openFinish').code === 'SUCCESS';
 }
 
 export async function finishTasks(
@@ -187,18 +230,20 @@ export async function finishTasks(
   referer: string,
   tasks: JsonObject[],
   lines: string[],
-): Promise<void> {
+): Promise<boolean> {
   const log = ctx.logger.child('cmcc_wed');
+  let ok = true;
   const todo = tasks.filter(
     (task) =>
+      String(task.taskId ?? '').trim() &&
       !Object.prototype.hasOwnProperty.call(MANUAL_SKIP, String(task.taskId || '')) &&
-      task.status !== 2 &&
+      String(task.status) !== '2' &&
       quotaLeft(task) !== 0,
   );
-  if (!todo.length) return;
+  if (!todo.length) return true;
   const taskStatus = async (tid: string): Promise<JsonObject> => {
-    const list = await wedApi(client, referer, 'taskList');
-    return (Array.isArray(list) ? list : []).find((task) => task.taskId === tid) || {};
+    const list = await taskList(client, referer);
+    return list.find((task) => String(task.taskId) === tid) || {};
   };
   const finishOnce = async (tid: string): Promise<JsonObject> => {
     let response: JsonObject | undefined;
@@ -210,24 +255,35 @@ export async function finishTasks(
         break;
       } catch (error) {
         lastError = error;
-        if (!errorMessage(error).includes('160030')) throw error;
+        if (!(error instanceof WedApiError) || error.code !== '160030') throw error;
       }
     }
     if (response === undefined) throw lastError;
     return response;
   };
 
+  const submitted = new Set<string>();
   for (const task of todo) {
-    const tid = String(task.taskId || '');
+    const tid = activityId(task.taskId, '周三充值日任务');
+    if (submitted.has(tid)) continue;
+    submitted.add(tid);
     const title = task.title || tid;
     const jump = String(task.jumpUrl || '');
+    const reportCompletion = (response: JsonObject): void => {
+      const add = (isRecord(response.data) ? response.data.addDrawTimes : undefined) ?? response.addDrawTimes;
+      lines.push(`[任务] ${title} 代做成功${add ? `，+${add} 次` : ''}`);
+    };
     let done = false;
     try {
-      const response = await finishOnce(tid);
-      const add = (response.data as JsonObject | undefined)?.addDrawTimes ?? response.addDrawTimes;
-      lines.push(`[任务] ${title} 代做成功${add ? `，+${add} 次` : ''}`);
+      reportCompletion(await finishOnce(tid));
       done = true;
     } catch (error) {
+      if (isActivityRejection(error)) throw error;
+      if (!(error instanceof WedApiError) || error.code === '160030') {
+        ok = false;
+        lines.push(`[任务] ${title} 上报失败，停止重复提交: ${errorMessage(error)}`);
+        continue;
+      }
       log.info(`[任务] ${title} 直接上报未过（${errorMessage(error)}），改走 jt 握手`);
     }
 
@@ -239,61 +295,75 @@ export async function finishTasks(
           headers: apiHeaders(referer),
           timeoutMs: 30000,
         });
-        const jt = response.json<JsonObject>().data;
+        const payload = activityResponse(response, 'getJtToken');
+        const jt = payload.code == null || String(payload.code) === '0' || payload.code === 'SUCCESS'
+          ? payload.data : undefined;
         if (typeof jt === 'string' && jt) {
           handshakeOk = await openHandshakeWed(ctx, cfg, jump, jt);
           log.info(`[任务] jt 握手${handshakeOk ? '完成' : '未通过'}: ${title}`);
         }
       } catch (error) {
-        log.warn(`[任务] ${title} jt 握手异常: ${errorMessage(error)}`);
+        if (isActivityRejection(error)) throw error;
+        ok = false;
+        lines.push(`[任务] ${title} jt 握手异常: ${errorMessage(error)}`);
+        continue;
       }
       if (handshakeOk) {
         try {
           let current = await taskStatus(tid);
-          if (current.status !== 2) {
+          if (String(current.status) !== '2') {
             await ctx.runtime.sleep(1000);
             current = await taskStatus(tid);
           }
-          if (current.status === 2) {
+          if (String(current.status) === '2') {
             lines.push(`[任务] ${title} 代做成功（+1 次）`);
             done = true;
           }
-        } catch {
-          // Status refresh is best-effort after a successful handshake.
+        } catch (error) {
+          if (isActivityRejection(error)) throw error;
+          ok = false;
+          lines.push(`[任务] ${title} 状态复查失败: ${errorMessage(error)}`);
+          continue;
         }
       }
     }
 
     if (!done) {
       try {
-        if (jump && parseUrl(jump).hostname === 'wx.10086.cn') {
+        if (jump) {
           try {
             assertSafeUrl(jump, ['wx.10086.cn']);
-            await client.get(jump, { timeoutMs: 30000 });
-          } catch {
+            const visit = await client.get(jump, { timeoutMs: 30000, allowRedirects: false });
+            visit.raiseForStatus();
+          } catch (error) {
+            if (isActivityRejection(error)) throw error;
             // Continue to the final submit attempt.
           }
         }
-        const response = await finishOnce(tid);
-        const add = (response.data as JsonObject | undefined)?.addDrawTimes ?? response.addDrawTimes;
-        lines.push(`[任务] ${title} 代做成功${add ? `，+${add} 次` : ''}`);
+        reportCompletion(await finishOnce(tid));
         done = true;
       } catch (error) {
+        if (isActivityRejection(error)) throw error;
         lines.push(`[任务] ${title} 上报失败: ${errorMessage(error)}`);
       }
     }
-    if (!done) await ctx.runtime.sleep((1 + Math.random()) * 1000);
+    if (!done) {
+      ok = false;
+      await ctx.runtime.sleep((1 + Math.random()) * 1000);
+    }
   }
+  return ok;
 }
 
 export async function receiveReady(
   ctx: ServiceContext,
   client: HttpClient,
   referer: string,
-  state: JsonObject,
+  state: PuzzleState,
   lines: string[],
-): Promise<void> {
-  const pictures = state.pictureList || {};
+): Promise<boolean> {
+  const pictures = state.pictureList;
+  let ok = true;
   const indices = Object.keys(pictures).sort((a, b) => Number(a) - Number(b));
   for (const indexText of indices) {
     if (!puzzleComplete(pictures[indexText] || {})) continue;
@@ -307,14 +377,16 @@ export async function receiveReady(
     });
     let resp: JsonObject;
     try {
-      resp = response.json<JsonObject>();
-    } catch {
-      lines.push(`[领取] ${label} 领取失败: 响应异常`);
+      resp = activityResponse(response, '领取话费券');
+    } catch (error) {
+      if (isActivityRejection(error)) throw error;
+      ok = false;
+      lines.push(`[领取] ${label} 领取失败: ${errorMessage(error)}`);
       continue;
     }
     const msg = String(resp.msg || '');
-    if (resp.code === '0') {
-      const prizes = Array.isArray(resp.data?.actPrizes) ? resp.data.actPrizes : [];
+    if (String(resp.code) === '0') {
+      const prizes = activityList(isRecord(resp.data) ? resp.data.actPrizes ?? [] : [], '领取话费券');
       const names = prizes.map((item: JsonObject) => item.prizeName).filter(Boolean).join('、');
       const subtitles = prizes.map((item: JsonObject) => item.subTitle).filter(Boolean).join('、');
       lines.push(
@@ -323,10 +395,32 @@ export async function receiveReady(
     } else if (msg.includes('已领取')) {
       lines.push(`[领取] ${label} 已领取过`);
     } else {
+      ok = false;
       lines.push(`[领取] ${label} 领取失败: ${msg || resp.code}`);
     }
     await ctx.runtime.sleep((1 + Math.random()) * 1000);
   }
+  return ok;
+}
+
+async function pictureState(client: HttpClient, referer: string) {
+  const data = await wedApi(client, referer, 'queryPictureActInfo');
+  const drawTimes = asNumber(data.drawTimes, Number.NaN);
+  const activeIndex = asNumber(data.activeIndex ?? 1, Number.NaN);
+  if (!Number.isSafeInteger(drawTimes) || drawTimes < 0 ||
+      !Number.isSafeInteger(activeIndex) || activeIndex < 1) {
+    throw new Error('拼图次数或档位格式异常');
+  }
+  const pictures = data.pictureList ?? {};
+  if (!isRecord(pictures)) throw new Error('拼图碎片数据格式异常');
+  const pictureList: Record<string, Record<string, unknown>> = {};
+  for (const [index, pieces] of Object.entries(pictures)) {
+    if (!/^[1-9]\d*$/.test(index) || (pieces != null && !isRecord(pieces))) {
+      throw new Error('拼图碎片数据格式异常');
+    }
+    pictureList[index] = pieces ?? {};
+  }
+  return { drawTimes, activeIndex, pictureList };
 }
 
 export async function drawAll(
@@ -335,42 +429,48 @@ export async function drawAll(
   referer: string,
   lines: string[],
   maxDraws = 30,
-): Promise<void> {
+): Promise<boolean> {
   const log = ctx.logger.child('cmcc_wed');
+  let ok = true;
   let total = 0;
+  let previousTimes = Infinity;
   for (let draw = 0; draw < maxDraws; draw++) {
-    const state = await wedApi(client, referer, 'queryPictureActInfo');
-    const times = asInt(state.drawTimes || 0);
+    const state = await pictureState(client, referer);
+    const times = state.drawTimes;
     if (times <= 0) break;
-    const active = asInt(state.activeIndex || 1);
-    const pieces = state.pictureList?.[String(active)] || {};
+    const active = state.activeIndex;
+    const pieces = state.pictureList[String(active)];
     if (puzzleComplete(pieces)) {
       lines.push(`[抽奖] 拼图${active}已集齐但还剩 ${times} 次，暂存不用（解锁机制待观察）`);
       break;
     }
+    if (times >= previousTimes) {
+      ok = false;
+      lines.push('[抽奖] 剩余次数未减少，停止重复抽奖');
+      break;
+    }
+    previousTimes = times;
     const response = await client.post(`${API_WED}/drawPicture`, {
       json: { round: `dp${active}` },
       headers: apiHeaders(referer),
       timeoutMs: 30000,
     });
-    const resp = response.json<JsonObject>();
-    if (resp.code !== '0') {
+    const resp = activityResponse(response, '抽拼图');
+    if (String(resp.code) !== '0') {
+      ok = false;
       lines.push(`[抽奖] 停止: ${resp.code} ${resp.msg || ''}`);
       break;
     }
-    const prize = resp.data?.prize || {};
+    const prize = isRecord(resp.data) && isRecord(resp.data.prize) ? resp.data.prize : {};
     total++;
     log.info(`[抽奖] dp${active} 第${total}抽 → ${prize.prizeId}`);
     await ctx.runtime.sleep((1 + Math.random()) * 1000);
   }
   lines.push(`[抽奖] 本次共抽 ${total} 次`);
+  return ok;
 }
 
-export interface SeckillOptions {
-  at?: string | null;
-  lead?: number;
-  interval?: number;
-  maxAttempts?: number;
+export interface SeckillOptions extends SeckillTiming {
   dryRun?: boolean;
   force?: boolean;
 }
@@ -380,53 +480,59 @@ export async function serverTime(
   referer: string,
 ): Promise<{ nowSeconds: number; info: JsonObject }> {
   const detail = await wedApi(client, referer, 'queryDrawPrizeInfo');
-  return { nowSeconds: asNumber(detail.currentTime) / 1000, info: detail };
+  const currentTime = activityTimestampMs(detail.currentTime);
+  if (currentTime === undefined) throw new RangeError('服务器未返回有效的 currentTime 毫秒时间戳');
+  return { nowSeconds: currentTime / 1000, info: detail };
+}
+
+function scheduledHours(hours: unknown): number[] {
+  if (!Array.isArray(hours)) throw new Error('场次列表格式异常');
+  const result = new Set<number>();
+  for (const value of hours) {
+    const hour = asNumber(value, Number.NaN);
+    if (!Number.isInteger(hour) || hour < 0 || hour > 23) throw new Error('场次时间超出有效范围');
+    result.add(hour);
+  }
+  return Array.from(result).sort((a, b) => a - b);
 }
 
 export async function seckillRun(
   ctx: ServiceContext,
   cfg: CheckinConfig,
   options: SeckillOptions = {},
-): Promise<string[]> {
+): Promise<OperationResult> {
   const log = ctx.logger.child('cmcc_wed');
-  const at = options.at || '';
+  const at = validateSeckillTiming(options);
   const lead = options.lead ?? 0.4;
   const interval = options.interval ?? 0.35;
   const maxAttempts = options.maxAttempts ?? 120;
   const dryRun = Boolean(options.dryRun);
   const force = Boolean(options.force);
 
-  let exchanged = await exchangeSession(ctx, cfg.withActUrl(WED_ACT_URL));
-  let client = exchanged.client;
-  let referer = exchanged.referer;
+  const activityConfig = cfg.withActUrl(WED_ACT_URL);
+  let { client, referer } = await exchangeSession(ctx, activityConfig);
   const freshSession = async (): Promise<void> => {
-    exchanged = await exchangeSession(ctx, cfg.withActUrl(WED_ACT_URL));
-    client = exchanged.client;
-    referer = exchanged.referer;
+    ({ client, referer } = await exchangeSession(ctx, activityConfig));
   };
 
   let { nowSeconds: nowServer } = await serverTime(client, referer);
-  const skewMs = (nowServer - ctx.runtime.now()) * 1000;
-  let rec: JsonObject = {};
-  try {
-    const recResponse = await client.get(`${API_WED}/_pub/rec_login`, { timeoutMs: 15000 });
-    rec = recResponse.json<JsonObject>().data || {};
-  } catch {
-    rec = {};
+  const offsetSeconds = nowServer - ctx.runtime.now();
+  const skewMs = offsetSeconds * 1000;
+  const recResponse = await client.get(`${API_WED}/_pub/rec_login`, { timeoutMs: 15000 });
+  const schedule = activityResponse(recResponse, '场次查询');
+  if (schedule.code != null && String(schedule.code) !== '0' && schedule.code !== 'SUCCESS') {
+    throw new Error(`场次查询失败: ${schedule.code} ${schedule.msg ?? ''}`);
   }
-  let hours: number[];
-  let sessionNote: string;
-  if (Array.isArray(rec.seckillTime) && rec.seckillTime.length) {
-    hours = (rec.seckillTime as unknown[]).map((item) => asInt(item));
-    sessionNote = '服务端下发';
-  } else {
-    hours = [8];
-    sessionNote = '服务端未下发，按 App 显示取 08:00';
-  }
-  const infos: JsonObject[] = Array.isArray(rec.Seckillnfos) ? rec.Seckillnfos : [];
+  const rec = schedule.data ?? {};
+  if (!isRecord(rec)) throw new Error('场次查询响应格式异常');
+  const configuredHours = scheduledHours(rec.seckillTime ?? []);
+  const hours = configuredHours.length ? configuredHours : [8];
+  const sessionNote = configuredHours.length ? '服务端下发' : '服务端未下发，按 App 显示取 08:00';
+  const infos = activityList(rec.Seckillnfos ?? [], '秒杀奖品');
   const lines: string[] = [
     `服务器时间 ${formatCnDateTime(nowServer)}，本机时钟偏移 ${skewMs >= 0 ? '+' : ''}${Math.round(skewMs)}ms`,
   ];
+  const result = (rc: 0 | 1): OperationResult => ({ rc, lines, summary: lines.join('\n') });
   const sessionLines = hours.map((hour) => {
     const ts = cnWallTimeMs(nowServer, hour, 0, 0) / 1000;
     return `  ${String(hour).padStart(2, '0')}:00${ts < nowServer ? '（已过）' : ''}`;
@@ -446,19 +552,16 @@ export async function seckillRun(
   let targetSeconds: number;
   let source: string;
   if (at) {
-    const parsedAt = parseAtTime(at);
-    targetSeconds =
-      cnWallTimeMs(nowServer, parsedAt.hour, parsedAt.minute, parsedAt.second) / 1000;
-    source = `--at ${at}`;
+    targetSeconds = cnWallTimeMs(nowServer, at.hour, at.minute, at.second) / 1000;
+    source = `--at ${options.at}`;
   } else {
-    const future = hours.filter(
+    const first = hours.find(
       (hour) => cnWallTimeMs(nowServer, hour, 0, 0) / 1000 >= nowServer,
     );
-    if (!future.length) {
+    if (first === undefined) {
       lines.push('今日场次已全部结束，明日再跑（或 --at 指定场次）');
-      return lines;
+      return result(0);
     }
-    const first = future[0] as number;
     targetSeconds = cnWallTimeMs(nowServer, first, 0, 0) / 1000;
     source = `场次 ${String(first).padStart(2, '0')}:00`;
   }
@@ -470,41 +573,52 @@ export async function seckillRun(
   if (targetWeekday !== 3 && !force) {
     lines.push(
       `目标日 ${formatCnDateTime(targetSeconds).slice(5, 10)} 为周` +
-        `${'一二三四五六日'[targetWeekday - 1]}，非周三；确认活动改期请传 force=true 强制等待`,
+        `${cnWeekdayChinese(targetSeconds)}，非周三；确认活动改期请传 force=true 强制等待`,
     );
-    return lines;
+    return result(0);
   }
   const away = Math.trunc(targetSeconds - nowServer);
   lines.push(
-    `选定目标：${formatCnDateTime(targetSeconds)}（${source}，周${'一二三四五六日'[targetWeekday - 1]}），` +
+    `选定目标：${formatCnDateTime(targetSeconds)}（${source}，周${cnWeekdayChinese(targetSeconds)}），` +
       `距开始 ${away} 秒；提前 ${lead}s 开火，间隔 ${interval}s，预算 ${maxAttempts} 发`,
   );
   for (const line of lines) log.info(line);
   if (dryRun) {
     lines.push('[dry-run] 不发抢购请求');
-    return lines;
+    return result(0);
   }
 
-  let deadlineLocal = ctx.runtime.now() + Math.max(0, targetSeconds - lead - nowServer);
+  // rec_login can itself take several seconds. Use the skew measured when we
+  // read the server clock, not the instant the schedule finished loading.
+  let deadlineLocal = targetSeconds - lead - offsetSeconds;
   let refreshed = false;
+  let retriedClock = false;
   while (true) {
     const remain = deadlineLocal - ctx.runtime.now();
+    if (retriedClock && remain <= 150) throw new Error('未能重新校准服务器时间，已停止等待');
     if (remain <= 0) break;
     if (refreshed && remain > 30) {
-      await ctx.runtime.sleep(Math.min(remain - 30, 20) * 1000);
+      await sleepCountdown(ctx.runtime, Math.min(remain - 30, 20) * 1000);
       continue;
     }
     if (remain > 150) {
-      await ctx.runtime.sleep(Math.min(30, remain - 150) * 1000);
-      if (!refreshed) {
-        try {
-          nowServer = (await serverTime(client, referer)).nowSeconds;
-          deadlineLocal =
-            ctx.runtime.now() + Math.max(0, targetSeconds - lead - nowServer);
-        } catch {
-          await freshSession();
-        }
+      const waitMs = Math.min(30000, Math.ceil((remain - 150) * 1000));
+      await sleepCountdown(ctx.runtime, waitMs);
+      if (waitMs < 1000 && !retriedClock) continue;
+      let current: number;
+      try {
+        current = (await serverTime(client, referer)).nowSeconds;
+      } catch (error) {
+        if (error instanceof RangeError || isActivityRejection(error) || retriedClock ||
+            deadlineLocal - ctx.runtime.now() <= 150) throw error;
+        await freshSession();
+        retriedClock = true;
+        continue;
       }
+      if (current <= nowServer) throw new Error('服务器时间未向前推进，已停止等待');
+      retriedClock = false;
+      nowServer = current;
+      deadlineLocal = ctx.runtime.now() + (targetSeconds - lead - nowServer);
       continue;
     }
     if (!refreshed && remain > 30) {
@@ -512,12 +626,11 @@ export async function seckillRun(
       refreshed = true;
       continue;
     }
-    await ctx.runtime.sleep(Math.min(0.2, remain) * 1000);
+    await sleepCountdown(ctx.runtime, Math.min(0.2, remain) * 1000);
   }
 
-  let last = '';
   let fired = 0;
-  let finished = false;
+  let won = false;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     fired = attempt;
     const started = ctx.runtime.now();
@@ -528,38 +641,47 @@ export async function seckillRun(
         headers: apiHeaders(referer),
         timeoutMs: 10000,
       });
-      resp = response.json<JsonObject>();
+      resp = activityResponse(response, '秒杀');
     } catch (error) {
-      resp = { code: 'EXC', msg: errorMessage(error) };
+      lines.push(`[秒杀] 请求未取得有效结果，停止重试: ${errorMessage(error)}`);
+      break;
+    }
+    if ((typeof resp.code !== 'string' && typeof resp.code !== 'number') || !String(resp.code).trim()) {
+      lines.push('[秒杀] 抢购响应缺少状态码，停止重试');
+      break;
     }
     const code = String(resp.code);
     const msg = String(resp.msg || '');
     log.info(`[秒杀] 第${attempt}发: ${code} ${msg}`);
     if (code === SEK_SUCCESS_CODE) {
-      const prizes: JsonObject[] = Array.isArray(resp.data?.actPrizes)
-        ? resp.data.actPrizes
-        : [];
+      const prizes = activityList(isRecord(resp.data) ? resp.data.actPrizes ?? [] : [], '秒杀奖品');
+      if (!prizes.length) {
+        lines.push('[秒杀] 未返回中奖信息，停止重试');
+        break;
+      }
       for (const prize of prizes) {
         lines.push(
           `[秒杀] 抢中: ${prize.prizeName || prize.shortName || ''}` +
             `${prize.subTitle ? `（${prize.subTitle}）` : ''}`,
         );
       }
-      finished = true;
+      won = true;
       break;
     }
-    last = `${code} ${msg}`;
+    const last = `${code} ${msg}`;
     if (SEK_STOP_CODES.has(code)) {
       lines.push(`[秒杀] 停止: ${last}`);
-      finished = true;
+      break;
+    }
+    if (attempt === maxAttempts) {
+      lines.push(`[秒杀] ${maxAttempts} 发打完未中，最后响应: ${last}`);
       break;
     }
     const remain = interval - (ctx.runtime.now() - started);
     if (remain > 0) await ctx.runtime.sleep(remain * 1000);
   }
-  if (!finished) lines.push(`[秒杀] ${maxAttempts} 发打完未中，最后响应: ${last}`);
   lines.push(`[秒杀] 共尝试 ${fired} 发`);
-  return lines;
+  return result(won ? 0 : 1);
 }
 
 export class WedService {
@@ -569,24 +691,23 @@ export class WedService {
     const log = this.ctx.logger.child('cmcc_wed');
     const exchanged = await exchangeSession(this.ctx, cfg.withActUrl(WED_ACT_URL));
     const { client, referer } = exchanged;
-    await wedApi(client, referer, 'queryActivityInfo');
-    const state = await wedApi(client, referer, 'queryPictureActInfo');
-    const taskData = await wedApi(client, referer, 'taskList');
-    const tasks: JsonObject[] = Array.isArray(taskData) ? taskData : [];
+    // This records a visit and may complete the login task.
+    if (!dryRun) await wedData(client, referer, 'queryActivityInfo');
+    const state = await pictureState(client, referer);
+    const tasks = await taskList(client, referer);
     const lines: string[] = [];
-    const active = asInt(state.activeIndex || 1);
+    const active = state.activeIndex;
     const tier = TIER_NAMES[`dp${active}`] || `dp${active}`;
     lines.push(`剩余抽奖次数: ${state.drawTimes}，当前拼图: ${tier}（拼图${active}）`);
     lines.push(...puzzleLines(state));
     lines.push(...taskLines(tasks));
-    if (!dryRun) {
-      await finishTasks(this.ctx, cfg, client, referer, tasks, lines);
-      await drawAll(this.ctx, client, referer, lines);
-    }
-    const finalState = await wedApi(client, referer, 'queryPictureActInfo');
+    const tasksOk = dryRun || await finishTasks(this.ctx, cfg, client, referer, tasks, lines);
+    const drawsOk = dryRun || await drawAll(this.ctx, client, referer, lines);
+    const finalState = dryRun ? state : await pictureState(client, referer);
     lines.push(`终态: 剩余 ${finalState.drawTimes} 次`);
     lines.push(...puzzleLines(finalState));
-    const pictures = finalState.pictureList || {};
+    const pictures = finalState.pictureList;
+    let rewardsOk = true;
     const completed = Object.keys(pictures)
       .filter((index) => puzzleComplete(pictures[index] || {}))
       .sort((a, b) => Number(a) - Number(b));
@@ -599,19 +720,21 @@ export class WedService {
         .join('、');
       lines.push(`[领取] ${tiers} 已集齐，正式运行将自动领取`);
     } else if (completed.length) {
-      await receiveReady(this.ctx, client, referer, finalState, lines);
+      rewardsOk = await receiveReady(this.ctx, client, referer, finalState, lines);
     }
     if (dryRun) lines.push('[dry-run] 未做任务、未抽奖');
     const summary = lines.join('\n');
     log.info(summary);
-    return { rc: 0, summary, lines, data: { active, dry_run: dryRun } };
+    return {
+      rc: tasksOk && drawsOk && rewardsOk ? 0 : 1,
+      summary, lines, data: { active: finalState.activeIndex, dry_run: dryRun },
+    };
   }
 
   async runSeckill(cfg: CheckinConfig, options: SeckillOptions = {}): Promise<OperationResult> {
     const log = this.ctx.logger.child('cmcc_wed');
-    const lines = await seckillRun(this.ctx, cfg, options);
-    const summary = lines.join('\n');
-    log.info(summary);
-    return { rc: 0, summary, lines };
+    const result = await seckillRun(this.ctx, cfg, options);
+    log.info(result.summary);
+    return result;
   }
 }
