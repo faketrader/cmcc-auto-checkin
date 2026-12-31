@@ -2,7 +2,7 @@ import { CheckinConfig } from '../core/config';
 import { errorMessage } from '../core/errors';
 import { asInt, asNumber } from '../core/format';
 import { HttpClient } from '../core/http';
-import { localDateParts } from '../core/time';
+import { cnDateParts } from '../core/time';
 import type { JsonObject } from '../core/types';
 import { appendQuery } from '../core/url';
 import type { ServiceContext } from './context';
@@ -195,7 +195,7 @@ export async function runLottery(
   const head = `抽奖[${cfg.label}] 余额 ${wallet}（${cfg.cost}/次）→ 可抽 ${count} 次`;
   if (dryRun || count <= 0) return head;
 
-  const parts = localDateParts(ctx.runtime.now());
+  const parts = cnDateParts(ctx.runtime.now());
   const weekday = parts.weekday === 0 ? 7 : parts.weekday;
   if (
     (cfg.weekday && weekday !== cfg.weekday) ||

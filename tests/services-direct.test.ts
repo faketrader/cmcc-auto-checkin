@@ -166,7 +166,7 @@ test('fee service queries balances using current AES envelope and session cookie
 });
 
 test('flow service refreshes, writes rotated snapshots and reuses minted session', async () => {
-  const localNow = new Date(2026, 10, 20, 22, 42, 0, 0).getTime() / 1000;
+  const localNow = (Date.UTC(2026, 10, 20, 22, 42, 0, 0) - 8 * 3600 * 1000) / 1000;
   let autoLoginCalls = 0;
   let flowCalls = 0;
   const runtime = new MockRuntime((request) => {

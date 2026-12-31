@@ -1,7 +1,7 @@
 import { CheckinConfig } from '../core/config';
 import { PermissionDeniedError, errorMessage } from '../core/errors';
 import type { HttpClient } from '../core/http';
-import { formatLocalCompactDate } from '../core/time';
+import { formatCnCompactDate } from '../core/time';
 import type { JsonObject, OperationResult } from '../core/types';
 import type { ServiceContext } from './context';
 import {
@@ -108,7 +108,7 @@ export class SignService {
       await this.ctx.runtime.sleep(wait * 1000);
     }
 
-    const today = formatLocalCompactDate(this.ctx.runtime.now());
+    const today = formatCnCompactDate(this.ctx.runtime.now());
     let client: HttpClient | undefined;
     let referer = '';
     let statusData: JsonObject = {};

@@ -4,7 +4,7 @@ import { errorMessage } from '../core/errors';
 import { asInt } from '../core/format';
 import { HttpClient } from '../core/http';
 import type { Logger } from '../core/logger';
-import { formatLocalDate } from '../core/time';
+import { formatCnDate } from '../core/time';
 import type { JsonObject, OperationResult } from '../core/types';
 import type { ServiceContext } from './context';
 import { notify } from './cmcc';
@@ -235,7 +235,7 @@ export async function runSeedSign(
   }
   const data = info.data || {};
   const count = asInt(data.accumulateCount || 0);
-  const today = formatLocalDate(ctx.runtime.now());
+  const today = formatCnDate(ctx.runtime.now());
   const lastDate = state.last_sign_date;
   const lastCount = state.last_sign_count;
   if (lastDate === today) return '今日已签到（本地记录），跳过';

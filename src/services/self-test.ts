@@ -21,7 +21,7 @@ import { SessionService } from './session';
 import type { ServiceContext } from './context';
 import { TOK_IV } from './session';
 import { createContext } from './context';
-import { formatLocalDate } from '../core/time';
+import { formatCnDate } from '../core/time';
 
 function assert(condition: unknown, message: string): void {
   if (!condition) throw new Error(`self-test: ${message}`);
@@ -34,7 +34,7 @@ function localTime(
   hour: number,
   minute: number,
 ): number {
-  return new Date(year, month - 1, day, hour, minute, 0, 0).getTime() / 1000;
+  return (Date.UTC(year, month - 1, day, hour, minute, 0, 0) - 8 * 3600 * 1000) / 1000;
 }
 
 function quietRuntime(
@@ -301,7 +301,7 @@ export async function runSelfTests(baseRuntime: Runtime): Promise<{ summary: str
   );
   assert(drain.drained_last?.id === 'X' && drain.drained_last?.at === 1795000900, '用完记录错误');
 
-  const replayToday = formatLocalDate(1795001800);
+  const replayToday = formatCnDate(1795001800);
   const replay: JsonObject = {
     fail: 0,
     pushes: { low: replayToday, 'done:X': replayToday },

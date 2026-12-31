@@ -19,9 +19,9 @@ import {
   jsessionidOf,
 } from './session';
 import {
-  formatLocalDate,
-  formatLocalDateTime,
-  localDateParts,
+  cnDateParts,
+  formatCnDate,
+  formatCnDateTime,
 } from '../core/time';
 import type { JsonObject, OperationResult } from '../core/types';
 import type { ServiceContext } from './context';
@@ -258,7 +258,7 @@ export function normalizeFlow(out: JsonObject, nowValue?: number): JsonObject {
   const now = nowValue ?? Date.now() / 1000;
   const result = out.rspBody?.newPlanRemainQryRes || {};
   const list = result.planRemianFlowListRes || {};
-  const nowString = formatLocalDateTime(now);
+  const nowString = formatCnDateTime(now);
   const rows = flowEntries(out);
   const gone = rows.filter(
     (row) => row.expired || (row.expire && row.expire < nowString),
@@ -319,7 +319,7 @@ export async function snapshotAndPush(
   barkUrl: string,
   now: number,
 ): Promise<void> {
-  const today = formatLocalDate(now);
+  const today = formatCnDate(now);
   const daily: JsonObject[] = Array.isArray(state.daily)
     ? state.daily.filter((entry) => entry.d !== today)
     : [];
@@ -362,7 +362,7 @@ export async function snapshotAndPush(
     pushes.low = today;
   }
 
-  const nowString = formatLocalDateTime(now);
+  const nowString = formatCnDateTime(now);
   const before = new Map<string, JsonObject>();
   for (const item of Array.isArray(state.packages) ? state.packages : []) {
     before.set(String(item.id), item);
@@ -459,7 +459,7 @@ export class FlowService {
     }
     const tail = phone.slice(-4);
     const now = this.ctx.runtime.now();
-    const parts = localDateParts(now);
+    const parts = cnDateParts(now);
     if (!force && parts.hour >= FLOW_NIGHT_START && parts.hour < FLOW_NIGHT_END) {
       log.info('夜间时段，跳过');
       return { rc: 0, summary: '夜间时段，跳过', lines: ['夜间时段，跳过'], data: { skipped: 'night' } };
@@ -467,7 +467,7 @@ export class FlowService {
     const state = this.ctx.store.flowState(tail);
     const blocked = this.ctx.session.riskBlockedUntil(tail);
     if (blocked > now) {
-      const message = `风控静默中，跳过（至 ${formatLocalDateTime(blocked, false).slice(5)}）`;
+      const message = `风控静默中，跳过（至 ${formatCnDateTime(blocked).slice(5, 16)}）`;
       log.info(message);
       return { rc: 0, summary: message, lines: [message], data: { skipped: 'risk' } };
     }
