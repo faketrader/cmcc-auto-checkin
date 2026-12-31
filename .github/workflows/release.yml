@@ -15,6 +15,7 @@ concurrency:
 
 jobs:
   release:
+    if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -31,7 +32,7 @@ jobs:
       - name: 计算版本
         id: version
         run: |
-          git fetch --tags --force
+          git fetch --tags origin
           version="$(node scripts/version.mjs --next)"
           node -e '
             const v = process.argv[1];
@@ -54,15 +55,21 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - name: 创建版本标签与发布
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.value }}
         run: |
+          remote="$(git ls-remote --exit-code origin "$GITHUB_REF")"
+          if [[ "${remote%%[[:space:]]*}" != "$GITHUB_SHA" ]]; then
+            echo "::notice::默认分支已有新提交，本次构建仅保留 Actions 产物"
+            exit 0
+          fi
           if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; then
             echo "::error::版本标签已存在：$VERSION"
             exit 1
           fi
-          cat > /tmp/release-notes.md <<EOF
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
           ## ${VERSION}
 
           Quantumult X HTTP Backend 固定链接：
@@ -72,6 +79,10 @@ jobs:
           Scriptable 流量组件固定链接：
 
           https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/flow-widget.js
+
+          Node CLI 固定链接
+
+          https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/cli.js
 
           当前提交：${GITHUB_SHA}
 
@@ -84,22 +95,32 @@ jobs:
             dist/quanx-backend.js \
             dist/flow-widget.js \
             dist/cli.js \
+            --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "$VERSION" \
-            --notes-file /tmp/release-notes.md \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
             --latest
+          echo "created=true" >> "$GITHUB_OUTPUT"
       - name: 验证固定链接
+        if: steps.publish.outputs.created == 'true'
         env:
           VERSION: ${{ steps.version.outputs.value }}
         run: |
-          url="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/quanx-backend.js"
-          for attempt in $(seq 1 30); do
-            if curl -fsSL --max-time 30 "$url" | grep -q "China Mobile Auto Checkin ${VERSION}"; then
-              echo "固定链接已生效：$url"
-              exit 0
-            fi
-            echo "等待 GitHub 更新 latest 链接（${attempt}/30）"
-            sleep 5
+          dir="$(mktemp -d "$RUNNER_TEMP/verify-release.XXXXXXXX")"
+          trap 'rm -rf -- "$dir"' EXIT
+          for file in quanx-backend.js flow-widget.js cli.js; do
+            url="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/$file"
+            for attempt in {1..30}; do
+              if curl -fsSL --connect-timeout 10 --max-time 30 -o "$dir/$file" "$url" &&
+                  cmp -s "dist/$file" "$dir/$file"; then
+                echo "固定链接已验证，内容与 $VERSION 一致 $url"
+                break
+              fi
+              if [[ $attempt == 30 ]]; then
+                echo "::error::$file 固定链接未返回完整的 $VERSION 文件"
+                exit 1
+              fi
+              echo "等待 GitHub 更新 $file 固定链接（${attempt}/30）"
+              sleep 5
+            done
           done
-          echo "::error::固定链接尚未返回 ${VERSION}"
-          exit 1
