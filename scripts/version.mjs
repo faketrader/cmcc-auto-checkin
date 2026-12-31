@@ -6,7 +6,7 @@ import process from 'node:process';
 const root = path.resolve(import.meta.dirname, '..');
 const majorFile = JSON.parse(fs.readFileSync(path.join(root, 'version.json'), 'utf8'));
 const major = Number(process.env.VERSION_MAJOR || majorFile.major);
-if (!Number.isInteger(major) || major < 1) {
+if (!Number.isInteger(major) || major < 0) {
   throw new Error(`invalid major version: ${major}`);
 }
 

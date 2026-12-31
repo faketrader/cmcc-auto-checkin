@@ -125,10 +125,10 @@ Node CLI 保留原脚本的参数和磁盘状态文件。原 `cmcc_*.py` 命令�
 
 `.github/workflows/release.yml` 在每次推送到默认分支时计算 `major.yyyyMMdd.N`，日期使用 UTC，`N` 从当天已有标签的最大值递增。工作流先执行类型检查、构建与测试，再上传 Actions 产物并创建同名 Release 标签。
 
-当前版本为 `1.20261231.1`。固定链接始终下载最新版本，历史版本可使用：
+当前版本为 `0.20261231.1`。固定链接始终下载最新版本，历史版本可使用：
 
 ```text
-https://github.com/faketrader/cmcc-auto-checkin/releases/download/1.20261231.1/quanx-backend.js
+https://github.com/faketrader/cmcc-auto-checkin/releases/download/0.20261231.1/quanx-backend.js
 ```
 
 Release 资产还包括同版本的 `flow-widget.js` 与 `cli.js`。`version.json` 保存主版本号，后续切换大版本时修改该文件。

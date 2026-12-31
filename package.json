@@ -1,6 +1,6 @@
 {
   "name": "cmcc-auto-checkin",
-  "version": "1.20261231.1",
+  "version": "0.20261231.1",
   "private": true,
   "type": "module",
   "description": "中国移动自动签到与活动自动化，Quantumult X HTTP Backend 与 TypeScript 实现",

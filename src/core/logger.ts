@@ -53,5 +53,5 @@ export class Logger {
 }
 
 export function getRuntimeVersion(): string {
-  return typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.20261231.1';
+  return typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.20261231.1';
 }
