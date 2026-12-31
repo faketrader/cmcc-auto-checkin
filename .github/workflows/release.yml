@@ -93,12 +93,13 @@ jobs:
           VERSION: ${{ steps.version.outputs.value }}
         run: |
           url="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/quanx-backend.js"
-          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+          for attempt in $(seq 1 30); do
             if curl -fsSL --max-time 30 "$url" | grep -q "China Mobile Auto Checkin ${VERSION}"; then
               echo "固定链接已生效：$url"
               exit 0
             fi
-            sleep 3
+            echo "等待 GitHub 更新 latest 链接（${attempt}/30）"
+            sleep 5
           done
           echo "::error::固定链接尚未返回 ${VERSION}"
           exit 1
