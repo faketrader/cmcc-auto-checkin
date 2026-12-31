@@ -17,8 +17,8 @@
 ### 活动用法
 
 1. 凭证配置文件为根目录 `config3.json`（含辽宁号码的 phone / province_code /
-   city_code / jwt / app_token 字段，抓包获取方式见主 README「获取凭证」；
-   已被 `.gitignore` 覆盖，不会进入仓库）；
+   city_code / jwt / app_token 字段）。字段示例见 [config.example.json](../config.example.json)，
+   `config3.json` 已列入 `.gitignore`。
 
 2. 运行（**命令需在项目根目录执行**；默认读根目录 `config.json`，非辽宁号码
    会提示地域不符，辽宁号码请用 `--config config3.json` 指定）：
@@ -31,7 +31,7 @@
    Quantumult X Backend 使用 `POST /checkin/v1/liaoning`，请求体传
    `{"dry_run":true}` 可只建立会话并查看状态。多个账号可用 `account` 字段指定配置。
 
-每次运行结果通过 Bark 推送（`config3.json` 里配置 `bark_url` 即可）。
+在 `config3.json` 里配置 `bark_url` 后，正式运行会通过 Bark 推送结果。预演不发送通知。
 
 ### 自动化内容
 
