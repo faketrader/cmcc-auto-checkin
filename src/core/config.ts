@@ -1,6 +1,6 @@
 import { AppError, UsageError } from './errors';
 import { isPhone } from './state';
-import { isRecord, type AccountConfig, type PersistentStore, type Runtime } from './types';
+import { isRecord, type AccountConfig, type PersistentStore } from './types';
 
 export const DEFAULTS = {
   province_code: '731',
@@ -269,13 +269,4 @@ export class ConfigRepository {
     }
     return existed;
   }
-}
-
-export function runtimeConfig(
-  _runtime: Runtime,
-  account: string,
-  raw: AccountConfig,
-  options: Omit<ConfigOptions, 'account'> = {},
-): CheckinConfig {
-  return new CheckinConfig(raw, { ...options, account });
 }

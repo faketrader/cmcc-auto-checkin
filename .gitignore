@@ -10,6 +10,8 @@ config.json
 config2.json
 config3.json
 .cmcc_backend_state.json
+.cmcc_backend_state.json.lock/
+.cmcc-update-*/
 node_modules/
 dist/
 npm-debug.log*

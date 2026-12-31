@@ -50,12 +50,17 @@ await build({
   ...shared,
   entryPoints: [path.join(root, 'src/cli/entry.ts')],
   platform: 'node',
-  format: 'esm',
+  format: 'iife',
   target: ['node20'],
   outfile: path.join(outdir, 'cli.js'),
   banner: {
-    js: `#!/usr/bin/env node\n/* China Mobile Auto Checkin ${version} | Node CLI */`,
+    // A standalone .js may be loaded as CommonJS or ESM by its parent project.
+    js: `#!/usr/bin/env node
+/* China Mobile Auto Checkin ${version} | Node CLI */
+import('node:module').then(({ createRequire }) => {
+const require = createRequire(process.argv[1]);`,
   },
+  footer: { js: '});' },
 });
 
 for (const name of ['quanx-backend.js', 'flow-widget.js', 'cli.js']) {

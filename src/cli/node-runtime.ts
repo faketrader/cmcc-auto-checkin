@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { constants as cryptoConstants } from 'node:crypto';
 import zlib from 'node:zlib';
+import { isRecord } from '../core/types';
 import { errorMessage } from '../core/errors';
 import { getRuntimeVersion } from '../core/logger';
 import { CMLIVE_BASE } from '../services/extra';
@@ -20,165 +21,240 @@ import type {
 
 const GENERIC_STATE_FILE = '.cmcc_backend_state.json';
 
-export function defaultStateDirectory(): string {
-  let entry = path.resolve(process.argv[1] || path.join(process.cwd(), 'dist/cli.js'));
-  try {
-    entry = fs.realpathSync(entry);
-  } catch {
-    // A virtual argv path can be used before any file exists.
-  }
-  const directory = path.dirname(entry);
-  return path.basename(directory) === 'dist' ? path.dirname(directory) : process.cwd();
+function hasCode(error: unknown, code: string): boolean {
+  return error instanceof Error && 'code' in error && error.code === code;
 }
 
-function scriptableDirectory(): string {
-  return (
-    process.env.CMCC_ICLOUD_DIR ||
-    path.join(
-      os.homedir(),
-      'Library',
-      'Mobile Documents',
-      'iCloud~dk~simonbs~Scriptable',
-      'Documents',
-    )
+export function cliEntryPath(): string {
+  const entry = path.resolve(process.argv[1] || 'dist/cli.js');
+  return fs.existsSync(entry) ? fs.realpathSync(entry) : entry;
+}
+
+export function defaultStateDirectory(): string {
+  const directory = path.dirname(cliEntryPath());
+  return path.basename(directory) === 'dist' ? path.dirname(directory) : directory;
+}
+
+function scriptableDirectory(env: NodeJS.ProcessEnv): string {
+  return env.CMCC_ICLOUD_DIR || path.join(
+    env.HOME || os.homedir(), 'Library', 'Mobile Documents', 'iCloud~dk~simonbs~Scriptable', 'Documents',
   );
+}
+
+export function writePrivateFile(file: string, text: string): void {
+  // A private directory keeps credentials inaccessible until the atomic rename.
+  const tempDir = fs.mkdtempSync(path.join(path.dirname(file), '.cmcc-update-'));
+  const temp = path.join(tempDir, 'data');
+  try {
+    fs.writeFileSync(temp, text, { mode: 0o600, flag: 'wx' });
+    fs.renameSync(temp, file);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+function readOptional(file: string): string | undefined {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    if (hasCode(error, 'ENOENT')) return undefined;
+    throw error;
+  }
+}
+
+function directoryEntries(directory: string): string[] {
+  try {
+    return fs.readdirSync(directory);
+  } catch (error) {
+    if (hasCode(error, 'ENOENT')) return [];
+    throw error;
+  }
+}
+
+type FileLocation =
+  | { kind: 'index'; directory: string; pattern: RegExp }
+  | { kind: 'private' | 'snapshot'; file: string }
+  | { kind: 'generic' };
+
+const LEGACY_PREFIXES = new Map([
+  ['profile', '.cmcc_session_'],
+  ['jwt', '.cmcc_jwt_cache_'],
+  ['mint', '.cmcc_mint_'],
+  ['seed-state', '.cmcc_seed_state_'],
+  ['flow-state', '.cmcc_flow_state_'],
+]);
+
+// The owner file also protects recovery. Only one contender can remove the
+// dead owner's marker, so a second one cannot release its successor's lock.
+function recoverAbandonedLock(lockDir: string): void {
+  try {
+    const directory = fs.lstatSync(lockDir);
+    if (!directory.isDirectory()) throw new Error('本地账号索引锁路径无效');
+    const entries = fs.readdirSync(lockDir);
+    const [owner] = entries;
+    if (!owner) {
+      // Owner creation/removal is normally instantaneous.
+      if (Date.now() - directory.mtimeMs > 10_000) fs.rmdirSync(lockDir);
+      return;
+    }
+    if (entries.length !== 1 || !/^[1-9]\d*$/.test(owner)) throw new Error('本地账号索引锁内容无效');
+    const marker = path.join(lockDir, owner);
+    const file = fs.lstatSync(marker);
+    if (!file.isFile() || file.size) throw new Error('本地账号索引锁标记无效');
+    try {
+      process.kill(Number(owner), 0);
+      return;
+    } catch (error) {
+      if (!hasCode(error, 'ESRCH')) return;
+    }
+    fs.unlinkSync(marker);
+    fs.rmdirSync(lockDir);
+  } catch (error) {
+    if (!hasCode(error, 'ENOENT') && !hasCode(error, 'ENOTEMPTY')) throw error;
+  }
 }
 
 export class NodeFileStore implements PersistentStore {
   private readonly genericFile: string;
-  private generic: Record<string, string>;
   private readonly root: string;
   private readonly iCloud: string;
+  private locked = false;
 
   constructor(
     root = process.env.CMCC_STATE_DIR || defaultStateDirectory(),
-    iCloud = scriptableDirectory(),
+    iCloud = scriptableDirectory(process.env),
   ) {
     this.root = path.resolve(root);
     this.iCloud = path.resolve(iCloud);
-    fs.mkdirSync(this.root, { recursive: true });
     this.genericFile = path.join(this.root, GENERIC_STATE_FILE);
-    this.generic = this.loadGeneric();
   }
 
   private loadGeneric(): Record<string, string> {
+    const raw = readOptional(this.genericFile);
+    if (raw === undefined) return {};
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.genericFile, 'utf8'));
-      return parsed && typeof parsed === 'object' ? parsed : {};
+      parsed = JSON.parse(raw);
     } catch {
-      return {};
+      throw new Error('本地账号索引不是合法 JSON，已停止写入');
     }
-  }
-
-  private saveGeneric(): void {
-    const temp = `${this.genericFile}.${process.pid}.tmp`;
-    fs.writeFileSync(temp, JSON.stringify(this.generic), { mode: 0o600 });
-    fs.renameSync(temp, this.genericFile);
-  }
-
-  private mappedPath(key: string): { file?: string; generic?: boolean; direct?: boolean } {
-    let match = /^profile:([A-Za-z0-9_-]+)$/.exec(key);
-    if (match) return { file: path.join(this.root, `.cmcc_session_${match[1]}.json`) };
-    match = /^jwt:([A-Za-z0-9_-]+)$/.exec(key);
-    if (match) return { file: path.join(this.root, `.cmcc_jwt_cache_${match[1]}.json`) };
-    match = /^mint:([A-Za-z0-9_-]+)$/.exec(key);
-    if (match) return { file: path.join(this.root, `.cmcc_mint_${match[1]}.json`) };
-    match = /^seed-state:([A-Za-z0-9_-]+)$/.exec(key);
-    if (match) return { file: path.join(this.root, `.cmcc_seed_state_${match[1]}.json`) };
-    match = /^flow-state:([A-Za-z0-9_-]+)$/.exec(key);
-    if (match) return { file: path.join(this.root, `.cmcc_flow_state_${match[1]}.json`) };
-    match = /^flow-latest:([A-Za-z0-9_-]+)$/.exec(key);
-    if (match) return { file: path.join(this.iCloud, `flow_${match[1]}.json`), direct: true };
-    match = /^flow-snapshot:([A-Za-z0-9_-]+):(\d+)$/.exec(key);
-    if (match) {
-      return { file: path.join(this.iCloud, `flow_${match[1]}_${match[2]}.json`), direct: true };
+    if (!isRecord(parsed)) throw new Error('本地账号索引必须是对象');
+    const values: Record<string, string> = Object.create(null);
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value !== 'string') throw new Error('本地账号索引含无效字段');
+      values[key] = value;
     }
-    return { generic: true };
+    return values;
   }
 
-  private scanProfileTails(): string[] {
-    try {
-      return fs
-        .readdirSync(this.root)
-        .map((name) => /^\.cmcc_session_([A-Za-z0-9_-]+)\.json$/.exec(name)?.[1])
-        .filter((value): value is string => Boolean(value))
-        .sort();
-    } catch {
-      return [];
-    }
-  }
-
-  private flowSnapshotTimestamps(tail: string): number[] {
-    const values = new Set<number>();
-    try {
-      const stored = JSON.parse(this.generic[`flow-snapshot-index:${tail}`] || '[]');
-      if (Array.isArray(stored)) {
-        for (const value of stored) {
-          const timestamp = Number(value);
-          if (Number.isSafeInteger(timestamp) && timestamp > 0) values.add(timestamp);
-        }
+  withLock<T>(_key: string, operation: () => T): T {
+    // All generic keys share one JSON file. The callback is synchronous and
+    // may call set() when assigning an account slot.
+    if (this.locked) return operation();
+    fs.mkdirSync(this.root, { recursive: true, mode: 0o700 });
+    const lockDir = this.genericFile + '.lock';
+    const owner = path.join(lockDir, String(process.pid));
+    const deadline = performance.now() + 3_000;
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    for (;;) {
+      try {
+        fs.mkdirSync(lockDir, { mode: 0o700 });
+        break;
+      } catch (error) {
+        if (!hasCode(error, 'EEXIST')) throw error;
+        recoverAbandonedLock(lockDir);
+        if (performance.now() >= deadline) throw new Error('本地账号索引锁等待超时');
+        Atomics.wait(wait, 0, 0, 10);
       }
-    } catch {
-      // Corrupt state is rebuilt from the snapshot filenames below.
     }
     try {
-      const prefix = `flow_${tail}_`;
-      for (const name of fs.readdirSync(this.iCloud)) {
-        if (!name.startsWith(prefix) || !name.endsWith('.json')) continue;
-        const raw = name.slice(prefix.length, -'.json'.length);
-        if (!/^\d+$/.test(raw)) continue;
-        const timestamp = Number(raw);
-        if (Number.isSafeInteger(timestamp) && timestamp > 0) values.add(timestamp);
-      }
-    } catch {
-      // A missing iCloud directory simply has no legacy snapshots to index.
+      fs.writeFileSync(owner, '', { flag: 'wx', mode: 0o600 });
+      this.locked = true;
+      return operation();
+    } finally {
+      const acquired = this.locked;
+      this.locked = false;
+      if (acquired) fs.unlinkSync(owner);
+      fs.rmdirSync(lockDir);
     }
-    return Array.from(values).sort((a, b) => a - b);
+  }
+
+  private updateGeneric(key: string, value?: string): void {
+    this.withLock(key, () => {
+      const state = this.loadGeneric();
+      if (state[key] === value) return;
+      if (value === undefined) delete state[key];
+      else state[key] = value;
+      writePrivateFile(this.genericFile, JSON.stringify(state));
+    });
+  }
+
+  private mappedPath(key: string): FileLocation {
+    if (key === 'profile-index') {
+      return { kind: 'index', directory: this.root, pattern: /^\.cmcc_session_(\d{4}(?:_a\d+)?)\.json$/ };
+    }
+    const [kind, slot, timestamp, extra] = key.split(':');
+    if (!kind || !slot || !/^[A-Za-z0-9_-]+$/.test(slot) || extra !== undefined) return { kind: 'generic' };
+    if (kind === 'flow-snapshot' && timestamp && /^\d+$/.test(timestamp)) {
+      return { kind: 'snapshot', file: path.join(this.iCloud, `flow_${slot}_${timestamp}.json`) };
+    }
+    if (timestamp !== undefined) return { kind: 'generic' };
+    if (kind === 'flow-latest') {
+      return { kind: 'snapshot', file: path.join(this.iCloud, `flow_${slot}.json`) };
+    }
+    if (kind === 'flow-snapshot-index') {
+      return { kind: 'index', directory: this.iCloud, pattern: new RegExp(`^flow_${slot}_([1-9][0-9]*)[.]json$`) };
+    }
+    const prefix = LEGACY_PREFIXES.get(kind);
+    return prefix
+      ? { kind: 'private', file: path.join(this.root, prefix + slot + '.json') }
+      : { kind: 'generic' };
   }
 
   get(key: string): string | undefined {
-    if (key === 'profile-index') return JSON.stringify(this.scanProfileTails());
-    const snapshotIndex = /^flow-snapshot-index:([A-Za-z0-9_-]+)$/.exec(key);
-    if (snapshotIndex) return JSON.stringify(this.flowSnapshotTimestamps(snapshotIndex[1] as string));
-    const mapped = this.mappedPath(key);
-    if (mapped.generic) return this.generic[key];
-    try {
-      return fs.readFileSync(mapped.file as string, 'utf8');
-    } catch {
-      return undefined;
+    const location = this.mappedPath(key);
+    if (location.kind === 'index') {
+      // The files are authoritative, including snapshots written by Python.
+      const entries = directoryEntries(location.directory).flatMap((name) => {
+        const item = location.pattern.exec(name)?.[1];
+        return item ? [item] : [];
+      });
+      return JSON.stringify(key === 'profile-index'
+        ? entries.sort()
+        : entries.map(Number).filter(Number.isSafeInteger).sort((a, b) => a - b));
     }
+    if (location.kind === 'generic') return this.loadGeneric()[key];
+    return readOptional(location.file);
   }
 
   set(key: string, value: string): void {
-    if (key === 'profile-index') return;
-    const mapped = this.mappedPath(key);
-    if (mapped.generic) {
-      this.generic[key] = value;
-      this.saveGeneric();
+    const location = this.mappedPath(key);
+    if (location.kind === 'index') return;
+    if (location.kind === 'generic') return this.updateGeneric(key, value);
+    if (location.kind === 'snapshot') {
+      // iCloud requires an in-place update to keep the original inode.
+      const { O_WRONLY, O_CREAT, O_TRUNC, O_NOFOLLOW } = fs.constants;
+      const fd = fs.openSync(location.file, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600);
+      try {
+        fs.fchmodSync(fd, 0o600);
+        fs.writeFileSync(fd, value, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
       return;
     }
-    const file = mapped.file as string;
-    if (mapped.direct) {
-      fs.writeFileSync(file, value, 'utf8');
-      return;
-    }
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(temp, value, { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(temp, file);
+    fs.mkdirSync(this.root, { recursive: true, mode: 0o700 });
+    writePrivateFile(location.file, value);
   }
 
   remove(key: string): void {
-    const mapped = this.mappedPath(key);
-    if (mapped.generic) {
-      delete this.generic[key];
-      this.saveGeneric();
-      return;
-    }
+    const location = this.mappedPath(key);
+    if (location.kind === 'index') return;
+    if (location.kind === 'generic') return this.updateGeneric(key);
     try {
-      fs.unlinkSync(mapped.file as string);
-    } catch {
-      // Missing keys are already removed.
+      fs.unlinkSync(location.file);
+    } catch (error) {
+      if (!hasCode(error, 'ENOENT')) throw error;
     }
   }
 
@@ -202,118 +278,132 @@ function decodeBody(buffer: Buffer, encoding: string): Buffer {
       return zlib.inflateRawSync(buffer);
     }
   }
-  if (value === 'br' && typeof zlib.brotliDecompressSync === 'function') {
+  if (value === 'br') {
     return zlib.brotliDecompressSync(buffer);
   }
   return buffer;
 }
 
+const mobileHosts = new Set([
+  'wx.10086.cn', 'touch.10086.cn', 'client.app.coc.10086.cn', 'clientaccess.10086.cn',
+  new URL(CMLIVE_BASE).hostname,
+]);
+
 export function usesLegacyTls(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/\.$/, '');
-  if (host === '10086.cn' || host.endsWith('.10086.cn')) return true;
-  return host === new URL(CMLIVE_BASE).hostname.toLowerCase();
+  return mobileHosts.has(hostname.toLowerCase().replace(/\.$/, ''));
 }
 
 class NodeTransport implements Transport {
   request(request: TransportRequest): Promise<TransportResponse> {
     return new Promise((resolve, reject) => {
-      let target: URL;
-      try {
-        target = new URL(request.url);
-      } catch (error) {
-        reject(new Error(`URL 不合法: ${errorMessage(error)}`));
-        return;
-      }
+      const target = new URL(request.url);
       const isHttps = target.protocol === 'https:';
       if (!isHttps && target.protocol !== 'http:') {
-        reject(new Error(`不支持的协议: ${target.protocol}`));
-        return;
+        throw new Error(`不支持的协议: ${target.protocol}`);
       }
-      const headers: Record<string, string> = { ...request.headers };
+      if (target.username || target.password) throw new Error('URL 不支持内嵌凭证');
+      const { timeoutMs } = request;
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 0x7fffffff) {
+        throw new Error('请求超时时间无效');
+      }
+      const headers = { ...request.headers };
       const body = request.body === undefined ? undefined : Buffer.from(request.body, 'utf8');
-      if (
-        body &&
-        !Object.keys(headers).some((key) => key.toLowerCase() === 'content-length')
-      ) {
+      if (body && !Object.keys(headers).some((key) => key.toLowerCase() === 'content-length')) {
         headers['Content-Length'] = String(body.length);
       }
       const options: https.RequestOptions = {
-        protocol: target.protocol,
-        hostname: target.hostname,
-        port: target.port || (isHttps ? 443 : 80),
-        path: `${target.pathname}${target.search}`,
         method: request.method,
         headers,
         rejectUnauthorized: true,
       };
-      if (isHttps) {
-        if (usesLegacyTls(target.hostname)) {
-          options.ciphers = 'DEFAULT@SECLEVEL=1';
-          options.secureOptions =
-            (options.secureOptions || 0) | cryptoConstants.SSL_OP_LEGACY_SERVER_CONNECT;
+      if (isHttps && usesLegacyTls(target.hostname)) {
+        options.ciphers = 'DEFAULT@SECLEVEL=1';
+        if (['client.app.coc.10086.cn', 'clientaccess.10086.cn'].includes(target.hostname)) {
+          options.secureOptions = cryptoConstants.SSL_OP_LEGACY_SERVER_CONNECT;
         }
       }
       const client = isHttps ? https : http;
-      const req = client.request(options, (res) => {
+      // Passing the URL lets Node handle IPv6 brackets and escaped paths.
+      const req = client.request(target, options, (res) => {
         const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer | string) => {
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-        });
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
         res.on('error', reject);
         res.on('end', () => {
           try {
+            if (!res.complete || !res.statusCode) throw new Error('HTTP 响应不完整');
             const raw = Buffer.concat(chunks);
-            const encoding = String(res.headers['content-encoding'] || '');
-            const decoded = decodeBody(raw, encoding);
-            const headersOut: HeadersMap = {};
-            for (let i = 0; i < res.rawHeaders.length; i += 2) {
-              const name = res.rawHeaders[i] as string;
-              const value = res.rawHeaders[i + 1] as string;
-              const key = name.toLowerCase();
-              const existing = headersOut[key];
-              if (existing === undefined) headersOut[key] = [value];
-              else if (Array.isArray(existing)) existing.push(value);
-              else headersOut[key] = [existing, value];
+            const encoding = res.headers['content-encoding'] || '';
+            const decoded = raw.length === 0 ? raw : decodeBody(raw, encoding);
+            const headersOut: HeadersMap = Object.create(null);
+            for (const [key, values] of Object.entries(res.headersDistinct)) {
+              if (values) headersOut[key] = values;
             }
-            resolve({
-              statusCode: res.statusCode || 0,
-              headers: headersOut,
-              body: decoded.toString('utf8'),
-            });
+            resolve({ statusCode: res.statusCode, headers: headersOut, body: decoded.toString('utf8') });
           } catch (error) {
             reject(error);
           }
         });
       });
-      req.setTimeout(request.timeoutMs || 30000, () => {
-        req.destroy(new Error(`请求超时（${request.timeoutMs || 30000}ms）`));
-      });
-      req.on('error', reject);
-      if (body) req.write(body);
-      req.end();
+      // Socket inactivity alone omits DNS and connection establishment.
+      const timer = setTimeout(() => req.destroy(new Error(`请求超时（${timeoutMs}ms）`)), timeoutMs);
+      req.once('close', () => clearTimeout(timer));
+      req.once('error', reject);
+      req.end(body);
     });
   }
 }
 
 export interface NodeRuntime extends Runtime {
   readonly fileStore: NodeFileStore;
+  readonly widgetSource: string;
 }
 
-export function createNodeRuntime(options: { root?: string; env?: Record<string, string | undefined> } = {}): NodeRuntime {
-  const fileStore = new NodeFileStore(options.root);
+function widgetVersion(source: string): string {
+  return / (v\d+) /.exec(source)?.[1] ?? '';
+}
+
+function syncWidget(source: string, directory: string, state: JsonObject, tail: string): string | undefined {
+  if (!fs.existsSync(source)) return undefined;
+  const destination = path.join(directory, 'flow.js');
+  try {
+    const mtime = fs.statSync(source).mtimeMs;
+    const wanted = widgetVersion(fs.readFileSync(source, 'utf8'));
+    let reported = '';
+    try {
+      const log = fs.readFileSync(path.join(directory, `flow_widget_${tail}.log`), 'utf8');
+      reported = widgetVersion(log.trim().split(/\r?\n/).pop() ?? '');
+    } catch {
+      // A delayed iCloud log must not block publishing the widget.
+    }
+    const lagging = wanted && reported && reported !== wanted;
+    if (state.widget_mtime === mtime && !lagging && fs.existsSync(destination)) return undefined;
+    fs.copyFileSync(source, destination);
+    state.widget_mtime = mtime;
+    return `已同步 flow.js(${wanted}) → ${destination}`;
+  } catch (error) {
+    return `同步 flow.js 失败: ${errorMessage(error)}`;
+  }
+}
+
+export function createNodeRuntime(options: { root?: string; env?: NodeJS.ProcessEnv } = {}): NodeRuntime {
+  const env = options.env ?? process.env;
+  const fileStore = new NodeFileStore(
+    options.root || env.CMCC_STATE_DIR || defaultStateDirectory(), scriptableDirectory(env),
+  );
+  const sourcePath = cliEntryPath();
+  const widgetSource = path.resolve(env.CMCC_WIDGET_SOURCE || path.join(path.dirname(sourcePath), 'flow-widget.js'));
   return {
     kind: 'node',
     version: getRuntimeVersion(),
     store: fileStore,
     fileStore,
+    widgetSource,
     transport: new NodeTransport(),
     environment: {
       executor: 'cli',
       version: process.version,
-      sourcePath: process.argv[1] || '',
-      variables: process.env.CMCC_BACKEND_TOKEN
-        ? { token: process.env.CMCC_BACKEND_TOKEN }
-        : {},
+      sourcePath,
+      variables: env.CMCC_BACKEND_TOKEN ? { token: env.CMCC_BACKEND_TOKEN } : {},
     },
     sleep(ms: number): Promise<void> {
       return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
@@ -329,55 +419,14 @@ export function createNodeRuntime(options: { root?: string; env?: Record<string,
     },
     flowStorageIssue(): string | undefined {
       const directory = fileStore.iCloudDirectory();
-      if (fs.existsSync(directory)) return undefined;
+      if (fs.statSync(directory, { throwIfNoEntry: false })?.isDirectory()) return undefined;
       return (
-        `找不到 ${directory}\n` +
+        `找不到目录 ${directory}\n` +
         '先在 iPhone 上安装 Scriptable（免费）并打开一次，目录才会出现。'
       );
     },
-    syncFlowWidget(state: JsonObject, tail: string): string | undefined {
-      const source =
-        process.env.CMCC_WIDGET_SOURCE ||
-        path.join(
-          path.dirname(
-            path.resolve(process.argv[1] || path.join(process.cwd(), 'dist/cli.js')),
-          ),
-          'flow-widget.js',
-        );
-      if (!fs.existsSync(source)) return undefined;
-      const destination = path.join(fileStore.iCloudDirectory(), 'flow.js');
-      const sourceText = fs.readFileSync(source, 'utf8');
-      const versionMatch = / v(\d+) /.exec(sourceText);
-      const wantedVersion = versionMatch ? `v${versionMatch[1]}` : '';
-      let phoneVersion = '';
-      try {
-        const lines = fs
-          .readFileSync(
-            path.join(fileStore.iCloudDirectory(), `flow_widget_${tail}.log`),
-            'utf8',
-          )
-          .trim()
-          .split(/\r?\n/);
-        const last = lines[lines.length - 1] || '';
-        const match = / (v\d+) /.exec(last);
-        phoneVersion = match ? (match[1] as string) : '';
-      } catch {
-        phoneVersion = '';
-      }
-      const mtime = fs.statSync(source).mtimeMs;
-      const lagging = Boolean(
-        tail && wantedVersion && phoneVersion && phoneVersion !== wantedVersion,
-      );
-      if (state.widget_mtime === mtime && !lagging && fs.existsSync(destination)) {
-        return undefined;
-      }
-      try {
-        fs.copyFileSync(source, destination);
-        state.widget_mtime = mtime;
-        return `已同步 flow.js(${wantedVersion}) → ${destination}`;
-      } catch (error) {
-        return `同步 flow.js 失败: ${errorMessage(error)}`;
-      }
+    syncFlowWidget(state, tail) {
+      return syncWidget(widgetSource, fileStore.iCloudDirectory(), state, tail);
     },
   };
 }
