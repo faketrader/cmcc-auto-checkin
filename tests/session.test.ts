@@ -128,7 +128,8 @@ test('refresh encrypts request, captures Set-Cookie, persists profile and obeys 
   assert.equal(result.retCode, '000000');
   assert.equal(calls, 1);
   assert.match(String(result.cookie), /JSESSIONID=fresh-session/);
-  assert.match(profile.cookie, /UID=user-1/);
+  assert.equal(typeof profile.cookie, 'string');
+  assert.match(String(profile.cookie), /UID=user-1/);
   assert.equal(profile.validity_term, 1799999999000);
   assert.equal(ctx.store.profile('0000')?.phone, template.tel);
 

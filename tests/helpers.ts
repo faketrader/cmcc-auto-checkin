@@ -1,4 +1,4 @@
-import { Logger } from '../src/core/logger';
+import { getRuntimeVersion, Logger } from '../src/core/logger';
 import { MemoryStore } from '../src/core/state';
 import type {
   RuntimeEnvironment,
@@ -39,7 +39,7 @@ export class MockRuntime implements Runtime {
       autoAdvanceSleep?: boolean;
     } = {},
   ) {
-    this.version = options.version || '0.20261231.2';
+    this.version = options.version || getRuntimeVersion();
     this.store = options.store || new MemoryStore();
     this.currentNow = options.now ?? 1798694400;
     this.autoAdvanceSleep = Boolean(options.autoAdvanceSleep);

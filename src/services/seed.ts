@@ -1,13 +1,13 @@
-import { CheckinConfig } from '../core/config';
+import type { CheckinConfig } from '../core/config';
 import { sha256Hex, uuidV4 } from '../core/crypto';
-import { errorMessage } from '../core/errors';
-import { asInt } from '../core/format';
+import { errorMessage, safeMessage } from '../core/errors';
 import { HttpClient } from '../core/http';
 import type { Logger } from '../core/logger';
+import { isPhone } from '../core/state';
 import { formatCnDate } from '../core/time';
-import type { JsonObject, OperationResult } from '../core/types';
+import { isRecord, type OperationResult } from '../core/types';
 import type { ServiceContext } from './context';
-import { notify } from './cmcc';
+import { notify } from './notifications';
 
 export const SEED_BASE = 'https://dev.coc.10086.cn/coc3/coc3-market-activity';
 export const SEED_LOGIN_URL = 'https://dev.coc.10086.cn/coc3/gr/login/ssoRights/userLoginV2';
@@ -17,8 +17,6 @@ export const SEED_PAGE_KEY = '2026dmycj';
 export const SEED_ACTIVITY_ID = 17692;
 export const SEED_TASK_LIST_ID = 55;
 export const SEED_SIGN_TASK_ID = 3115;
-export const SEED_DEFAULT_CHANNEL = 'P00000011939';
-export const SEED_DEFAULT_WTAC = 'P00000008211_';
 export const SEED_USER_AGENT =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) ' +
   'AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148/wkwebview ' +
@@ -40,20 +38,61 @@ export function fmtAge(secondsValue: number): string {
   return `${minutes} 分钟`;
 }
 
-export function seedTargetKey(task: JsonObject): string {
-  const url = String(task.unfinishRedirectUrl || '');
-  const match = /\/online\/([^/?#]+)/.exec(url);
-  return match ? (match[1] as string) : '';
+type Fields = Record<string, unknown>;
+type EntryId = string | number;
+
+interface SeedResponse {
+  resultCode: number | string;
+  msg: string;
+  data?: unknown;
 }
 
-export class SeedAPI {
-  readonly client: HttpClient;
-  tokenFromTicket = false;
+type TicketResult =
+  | { ok: true; ticket: string }
+  | { ok: false; message: string; rejected: boolean };
+
+function loginRejected(response: Fields): boolean {
+  if (response.resultCode === -516 || response.resultCode === '-516') return true;
+  return typeof response.msg === 'string' &&
+    /(?:登录|凭证|令牌|会话|ticket|token)(?:状态|信息)?(?:已)?(?:失效|过期|无效|失败)|未登录|重新登录|请先?登录/i.test(response.msg);
+}
+
+function nonnegativeInt(value: unknown): number | undefined {
+  const number = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+  return typeof number === 'number' && Number.isSafeInteger(number) && number >= 0
+    ? number
+    : undefined;
+}
+
+function isEntryId(value: unknown): value is EntryId {
+  return typeof value === 'string'
+    ? value.trim().length > 0
+    : typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+function saveSeedState(ctx: ServiceContext, cfg: CheckinConfig, state: Fields): void {
+  if (!cfg.phone) return;
+  try {
+    ctx.store.saveSeedState(cfg.tail(), state);
+  } catch (error) {
+    ctx.logger.warn(`豆苗状态写入失败: ${errorMessage(error)}`);
+  }
+}
+
+export function seedTargetKey(task: Fields): string {
+  const url = String(task.unfinishRedirectUrl || '');
+  const match = /\/online\/([^/?#]+)/.exec(url);
+  return match?.[1] ?? '';
+}
+
+class SeedAPI {
+  private readonly client: HttpClient;
+  private ticket = '';
+  private expired = false;
 
   constructor(
     private readonly ctx: ServiceContext,
     private readonly cfg: CheckinConfig,
-    private readonly log: Logger,
   ) {
     this.client = new HttpClient(ctx.runtime, {
       headers: {
@@ -68,8 +107,7 @@ export class SeedAPI {
     });
   }
 
-  async refreshByTicketAsync(): Promise<boolean> {
-    const ticket = this.cfg.coc3_ticket;
+  async login(ticket: string): Promise<TicketResult> {
     const body = {
       ticket,
       ticketType: 11,
@@ -86,107 +124,121 @@ export class SeedAPI {
       const response = await this.client.post(SEED_LOGIN_URL, {
         json: body,
         timeoutMs: 30000,
+        allowRedirects: false,
       });
-      const resp = response.json<JsonObject>();
-      const token = resp.data?.token;
-      if (!token) {
-        this.log.warn(
-          `coc3_ticket 换 token 未成功（ticket 可能已失效）: ${JSON.stringify(resp).slice(0, 150)}`,
-        );
-        return false;
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        return { ok: false, message: `豆苗换签接口 HTTP ${response.statusCode}`, rejected: false };
       }
-      this.client.defaults.phone = String(token);
-      this.tokenFromTicket = true;
-      this.log.info(
-        `coc3_ticket 换新 token 成功（账号 ${resp.data?.mobileMask || '未知'}）`,
-      );
-      return true;
-    } catch (error) {
-      this.log.warn(`coc3_ticket 换 token 请求失败: ${errorMessage(error)}`);
-      return false;
+      const resp = response.json<unknown>();
+      if (!isRecord(resp)) return { ok: false, message: '豆苗换签响应异常', rejected: false };
+      const token = isRecord(resp.data) ? resp.data.token : undefined;
+      const code = resp.resultCode;
+      const rejected = loginRejected(resp);
+      if (rejected || (code != null && code !== 0 && !(typeof code === 'string' && /^0+$/.test(code))) ||
+          typeof token !== 'string' || !token.trim() || /[\r\n]/.test(token)) {
+        return { ok: false, message: 'coc3_ticket 换签失败，未取得活动令牌', rejected };
+      }
+      const mask = isRecord(resp.data) ? resp.data.mobileMask : undefined;
+      if (this.cfg.phone && typeof mask === 'string' && /^1[\d*]{10}$/.test(mask) &&
+          Array.from(mask).some((digit, index) => digit !== '*' && digit !== this.cfg.phone[index])) {
+        return { ok: false, message: '豆苗凭证与配置手机号不匹配', rejected: false };
+      }
+      this.ticket = ticket;
+      this.client.defaults.phone = token;
+      return { ok: true, ticket };
+    } catch {
+      return { ok: false, message: '豆苗换签请求失败或响应非 JSON', rejected: false };
     }
   }
 
-  async initialize(
-    mintTicket: (phone: string) => Promise<string | undefined>,
-  ): Promise<void> {
-    if (this.cfg.coc3_ticket) {
-      this.tokenFromTicket = await this.refreshByTicketAsync();
+  message(value: unknown, fallback = ''): string {
+    let text = typeof value === 'string' && value.trim() ? value : fallback;
+    for (const key of [this.ticket, this.client.defaults.phone]) {
+      if (key) text = text.split(key).join('[已隐藏]');
     }
-    if (!this.tokenFromTicket && this.cfg.phone) {
-      const ticket = await mintTicket(this.cfg.phone);
-      if (ticket) {
-        this.cfg.coc3_ticket = ticket;
-        this.tokenFromTicket = await this.refreshByTicketAsync();
-      }
-    }
+    return safeMessage(text).slice(0, 150);
   }
 
-  async post(path: string, body: JsonObject): Promise<JsonObject> {
-    let lastError: unknown;
-    for (let attempt = 1; attempt <= 2; attempt++) {
+  private async post(path: string, body: Fields, readOnly = false): Promise<SeedResponse> {
+    const expired = { resultCode: -516, msg: '豆苗登录已失效' };
+    if (this.expired) return expired;
+    // Only replay reads. A lost reply to a sign, task or claim may hide a committed write.
+    const attempts = readOnly ? 2 : 1;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
       try {
         const response = await this.client.post(`${SEED_BASE}${path}`, {
           json: body,
           timeoutMs: 30000,
+          allowRedirects: false,
         });
-        try {
-          return response.json<JsonObject>();
-        } catch {
-          return { resultCode: `HTTP_${response.statusCode}`, msg: '响应非 JSON' };
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          return { resultCode: `HTTP_${response.statusCode}`, msg: '网关请求失败' };
         }
-      } catch (error) {
-        lastError = error;
-        if (attempt === 1) await this.ctx.runtime.sleep(1000);
+        let data: unknown;
+        try {
+          data = response.json<unknown>();
+        } catch {
+          return { resultCode: 'INVALID_RESPONSE', msg: '响应非 JSON' };
+        }
+        if (!isRecord(data)) return { resultCode: 'INVALID_RESPONSE', msg: '响应格式错误' };
+        if (loginRejected(data)) {
+          this.expired = true;
+          return expired;
+        }
+        const code = typeof data.resultCode === 'string' && /^-?\d+$/.test(data.resultCode)
+          ? Number(data.resultCode) : data.resultCode;
+        if (typeof code !== 'number' || !Number.isSafeInteger(code)) {
+          return { resultCode: 'INVALID_RESPONSE', msg: '响应缺少有效结果码' };
+        }
+        return {
+          resultCode: code,
+          msg: this.message(data.msg),
+          data: typeof data.data === 'string' ? this.message(data.data) : data.data,
+        };
+      } catch {
+        if (attempt < attempts) await this.ctx.runtime.sleep(1000);
       }
     }
-    return { resultCode: 'NETWORK_ERROR', msg: errorMessage(lastError) };
+    return { resultCode: 'NETWORK_ERROR', msg: readOnly ? '网络请求失败' : '网络异常，操作结果未知' };
   }
 
-  home(): Promise<JsonObject> {
+  home(): Promise<SeedResponse> {
     return this.post('/api/activity/slgCredits/getSlgCreditsHomePage', {
       activityId: SEED_ACTIVITY_ID,
-    });
+    }, true);
   }
 
-  async authCheck(): Promise<string> {
+  async growth(): Promise<{ ok: true; value: number } | { ok: false; message: string }> {
     const response = await this.post('/api/activity/slgCredits/queryGrowthValue', {
       activityId: SEED_ACTIVITY_ID,
-    });
-    const message = String(response.msg || '');
-    if (response.resultCode === -516 || message.includes('登录')) {
-      return message || '登录已失效';
+    }, true);
+    if (response.resultCode !== 0) {
+      return { ok: false, message: `${response.resultCode} ${response.msg}`.trim() };
     }
-    return '';
+    const value = isRecord(response.data) ? nonnegativeInt(response.data.growthValue) : undefined;
+    return value === undefined
+      ? { ok: false, message: '阳光值字段无效' }
+      : { ok: true, value };
   }
 
-  async growth(): Promise<number | undefined> {
-    const response = await this.post('/api/activity/slgCredits/queryGrowthValue', {
-      activityId: SEED_ACTIVITY_ID,
-    });
-    if (response.resultCode !== 0) return undefined;
-    const value = response.data?.growthValue;
-    return value === undefined || value === null ? undefined : asInt(value);
-  }
-
-  tasks(): Promise<JsonObject> {
+  tasks(): Promise<SeedResponse> {
     return this.post('/cmpp-manage/task/getGrowthTaskList', {
       taskListId: SEED_TASK_LIST_ID,
-    });
+    }, true);
   }
 
-  signInfo(): Promise<JsonObject> {
+  signInfo(): Promise<SeedResponse> {
     return this.post('/cmpp-manage/task/getTaskSignInfo', {
       taskId: SEED_SIGN_TASK_ID,
       needQyCredits: 1,
       needLimit: 0,
-    });
+    }, true);
   }
 
-  sign(): Promise<JsonObject> {
-    const body: JsonObject = {
+  sign(): Promise<SeedResponse> {
+    const body: Fields = {
       taskId: SEED_SIGN_TASK_ID,
-      channelCode: this.cfg.coc3_channel || SEED_DEFAULT_CHANNEL,
+      channelCode: this.cfg.coc3_channel,
       needLimit: 0,
     };
     if (this.cfg.coc3_wtac) {
@@ -196,234 +248,243 @@ export class SeedAPI {
     return this.post('/cmpp-manage/task/accumulateSign', body);
   }
 
-  visit(taskId: number, visitUrl: string): Promise<JsonObject> {
+  visit(taskId: EntryId, visitUrl: string): Promise<SeedResponse> {
     return this.post('/cmpp-manage/task/visit', {
-      channelCode: this.cfg.coc3_channel || SEED_DEFAULT_CHANNEL,
+      channelCode: this.cfg.coc3_channel,
       visitUrl,
       taskId,
     });
   }
 
-  share(taskId: number): Promise<JsonObject> {
+  share(taskId: EntryId): Promise<SeedResponse> {
     return this.post('/cmpp-manage/task/share', {
-      channelCode: this.cfg.coc3_channel || SEED_DEFAULT_CHANNEL,
+      channelCode: this.cfg.coc3_channel,
       visitUrl: SEED_PAGE_KEY,
       taskId,
     });
   }
 
-  claim(recordId: number): Promise<JsonObject> {
+  claim(recordId: EntryId): Promise<SeedResponse> {
     return this.post('/api/activity/slgCredits/getGrowthBubble', {
       activityId: SEED_ACTIVITY_ID,
       creditsRecordId: recordId,
       referer: SEED_PAGE_KEY,
-      channelNo: this.cfg.coc3_channel || SEED_DEFAULT_CHANNEL,
+      channelNo: this.cfg.coc3_channel,
     });
   }
 }
 
-export async function runSeedSign(
+interface SignResult {
+  ok: boolean;
+  line: string;
+}
+
+async function runSeedSign(
   ctx: ServiceContext,
   cfg: CheckinConfig,
   api: SeedAPI,
-  state: JsonObject,
+  state: Fields,
   dryRun: boolean,
-): Promise<string> {
+): Promise<SignResult> {
+  const today = formatCnDate(ctx.runtime.now());
+  if (state.last_sign_date === today) return { ok: true, line: '今日已签到（本地记录），跳过' };
   const info = await api.signInfo();
   if (info.resultCode !== 0) {
-    return `签到信息获取失败: ${info.resultCode} ${info.msg || ''}`;
+    return { ok: false, line: `签到信息获取失败: ${info.resultCode} ${info.msg}` };
   }
-  const data = info.data || {};
-  const count = asInt(data.accumulateCount || 0);
-  const today = formatCnDate(ctx.runtime.now());
-  const lastDate = state.last_sign_date;
-  const lastCount = state.last_sign_count;
-  if (lastDate === today) return '今日已签到（本地记录），跳过';
-  if (lastCount !== undefined && lastCount !== null && count > Number(lastCount)) {
+  const count = isRecord(info.data) ? nonnegativeInt(info.data.accumulateCount) : undefined;
+  if (count === undefined) return { ok: false, line: '签到信息获取失败: 累计天数无效' };
+  const remember = (signed: number, line: string): SignResult => {
     if (!dryRun) {
       state.last_sign_date = today;
-      state.last_sign_count = count;
-      ctx.store.saveSeedState(cfg.tail(), state);
+      state.last_sign_count = signed;
+      saveSeedState(ctx, cfg, state);
     }
-    return '今日已签到（签到天数已增加），跳过';
-  }
-  if (
-    (lastCount === undefined || lastCount === null) &&
-    count > 0
-  ) {
-    if (!dryRun) {
-      state.last_sign_date = today;
-      state.last_sign_count = count;
-      ctx.store.saveSeedState(cfg.tail(), state);
-    }
-    return '检测到已有签到记录，今日不重复签到';
-  }
-  if (dryRun) return `签到状态：累计 ${count} 天，今日待签到`;
-  const response = await api.sign();
-  const awards = response.data;
-  if (
-    response.resultCode === 0 &&
-    Array.isArray(awards) &&
-    awards.length
-  ) {
-    const names = awards.map((award: JsonObject) => String(award.awardName || '奖励')).join('、');
-    state.last_sign_date = today;
-    state.last_sign_count = count + 1;
-    ctx.store.saveSeedState(cfg.tail(), state);
-    return `签到成功：${names}`;
-  }
-  const msg = String(response.msg || '');
-  const code = response.resultCode;
-  if ([500, 502].includes(Number(code)) || msg.includes('已签') || msg.includes('重复')) {
-    state.last_sign_date = today;
-    state.last_sign_count = count;
-    ctx.store.saveSeedState(cfg.tail(), state);
-    return `今日已签到（${msg || code}），跳过`;
-  }
-  return `签到失败: ${code} ${msg}`;
-}
-
-export async function doSeedTask(
-  api: SeedAPI,
-  task: JsonObject,
-): Promise<{ response: JsonObject; action: string }> {
-  const taskType = task.taskType;
-  const taskId = task.taskId;
-  if (taskType === 2) {
-    return { response: await api.share(taskId), action: 'share' };
-  }
-  return {
-    response: await api.visit(taskId, seedTargetKey(task)),
-    action: 'visit',
+    return { ok: true, line };
   };
+  const lastCount = nonnegativeInt(state.last_sign_count);
+  if (lastCount !== undefined && count > lastCount) {
+    return remember(count, '今日已签到（签到天数已增加），跳过');
+  }
+  if (lastCount === undefined && count > 0) {
+    return remember(count, '检测到已有签到记录，今日不重复签到');
+  }
+  if (dryRun) return { ok: true, line: `签到状态：累计 ${count} 天，今日待签到` };
+  const { resultCode, msg, data } = await api.sign();
+  if (resultCode === 0 && Array.isArray(data) && data.length && data.every(isRecord)) {
+    const names = data.map(award => api.message(award.awardName, '奖励')).join('、');
+    return remember(count + 1, `签到成功：${names}`);
+  }
+  // 500 and 502 are activity-specific codes on successful HTTP responses.
+  if (resultCode === 500 || resultCode === 502 || /已签|重复签到/.test(msg)) {
+    return remember(count, `今日已签到（${msg || resultCode}），跳过`);
+  }
+  return { ok: false, line: `签到失败: ${resultCode} ${msg || '未返回签到结果'}` };
 }
 
-export async function runSeedTasks(
+type SeedTask = {
+  taskId: EntryId;
+  taskType: number;
+  title: string;
+  status: number;
+  target: string;
+};
+
+function parseTasks(value: unknown): SeedTask[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const tasks = new Map<string, SeedTask>();
+  for (const item of value) {
+    if (!isRecord(item) || !isEntryId(item.taskId)) return undefined;
+    const taskType = nonnegativeInt(item.taskType);
+    const isFinish = nonnegativeInt(item.isFinish);
+    if (taskType === undefined || isFinish === undefined) return undefined;
+    const key = String(item.taskId);
+    const existing = tasks.get(key);
+    if (existing && existing.taskType !== taskType) return undefined;
+    if (existing && (existing.status === 1 || isFinish === 0)) continue;
+    tasks.set(key, {
+      taskId: item.taskId,
+      taskType,
+      title: typeof item.taskMainTitle === 'string' ? item.taskMainTitle : '',
+      status: isFinish,
+      target: seedTargetKey(item),
+    });
+  }
+  return Array.from(tasks.values());
+}
+
+async function runSeedTasks(
   ctx: ServiceContext,
   api: SeedAPI,
   dryRun: boolean,
-): Promise<{ lines: string[]; done: number }> {
+): Promise<{ lines: string[]; done: number; ok: boolean }> {
   const response = await api.tasks();
-  if (response.resultCode !== 0) {
-    return {
-      lines: [`任务清单获取失败: ${response.resultCode} ${response.msg || ''}`],
-      done: 0,
-    };
+  const tasks = response.resultCode === 0 ? parseTasks(response.data) : undefined;
+  if (!tasks) {
+    const reason = response.resultCode === 0 ? '任务数据无效' : `${response.resultCode} ${response.msg}`;
+    return { lines: [`任务清单获取失败: ${reason}`], done: 0, ok: false };
   }
-  const tasks: JsonObject[] = Array.isArray(response.data) ? response.data : [];
-  const todo = tasks.filter((task) => task.isFinish === 0);
   const lines: string[] = [];
-  if (dryRun) {
-    for (const task of todo) {
-      const title = task.taskMainTitle || `任务${task.taskId}`;
-      const taskType = task.taskType;
-      if (SEED_SKIP_REASONS[taskType]) {
-        lines.push(`· ${title}（${SEED_SKIP_REASONS[taskType]}，跳过）`);
-      } else if (taskType === 2) {
-        lines.push(`→ ${title}（分享，可自动完成）`);
-      } else if (taskType === 1 && seedTargetKey(task)) {
-        lines.push(`→ ${title}（浏览/直播，可自动完成）`);
-      } else if (seedTargetKey(task)) {
-        lines.push(`→ ${title}（领取/关注类，将尝试）`);
-      } else {
-        lines.push(`· ${title}（缺少目标页，跳过）`);
-      }
-    }
-    if (!todo.length) lines.push('任务已全部完成');
-    return { lines, done: 0 };
-  }
-
+  const accepted = new Set<string>();
   let done = 0;
-  const accepted = new Set<number>();
-  for (const task of todo) {
-    const title = task.taskMainTitle || `任务${task.taskId}`;
-    const taskType = task.taskType;
-    const taskId = task.taskId;
-    if (SEED_SKIP_REASONS[taskType]) {
-      lines.push(`· ${title}（${SEED_SKIP_REASONS[taskType]}，跳过）`);
+  let ok = true;
+  for (const { taskId, taskType, title: rawTitle, target, status } of tasks) {
+    if (status === 1) continue;
+    const title = api.message(rawTitle, `任务${taskId}`);
+    if (status !== 0) {
+      lines.push(`· ${title}（状态 ${status}，跳过）`);
       continue;
     }
-    if (![1, 2, 4, 5].includes(taskType)) {
-      lines.push(`· ${title}（类型 ${taskType}，跳过）`);
+    const skipReason = SEED_SKIP_REASONS[taskType];
+    if (skipReason || ![1, 2, 4, 5].includes(taskType)) {
+      lines.push(`· ${title}（${skipReason || '类型 ' + taskType}，跳过）`);
       continue;
     }
-    if (taskType !== 2 && !seedTargetKey(task)) {
+    if (taskType !== 2 && !target) {
       lines.push(`· ${title}（缺少目标页，跳过）`);
       continue;
     }
-    let outcome = await doSeedTask(api, task);
-    let data = outcome.response.data;
-    if (typeof data === 'string' && data.includes('频繁')) {
-      await ctx.runtime.sleep(5000);
-      outcome = await doSeedTask(api, task);
-      data = outcome.response.data;
+    if (dryRun) {
+      const action = taskType === 2 ? '分享，可自动完成'
+        : taskType === 1 ? '浏览/直播，可自动完成' : '领取/关注类，将尝试';
+      lines.push(`→ ${title}（${action}）`);
+      continue;
     }
-    if (outcome.response.resultCode !== 0) {
-      lines.push(`✗ ${title}：${outcome.response.msg || outcome.response.resultCode}`);
-    } else if (data === undefined || data === null || data === true) {
+    const submit = () => taskType === 2 ? api.share(taskId) : api.visit(taskId, target);
+    let outcome = await submit();
+    if (typeof outcome.data === 'string' && outcome.data.includes('频繁')) {
+      await ctx.runtime.sleep(5000);
+      outcome = await submit();
+    }
+    if (outcome.resultCode !== 0 || outcome.data === false) {
+      lines.push(`✗ ${title}：${outcome.msg || outcome.resultCode || '上报失败'}`);
+      ok = false;
+      if (outcome.resultCode === -516) return { lines, done, ok };
+    } else if (outcome.data == null || outcome.data === true) {
       lines.push(`✓ ${title} 已上报`);
-      accepted.add(taskId);
-      done++;
+      accepted.add(String(taskId));
     } else {
-      lines.push(`· ${title}：${typeof data === 'string' ? data : JSON.stringify(data)}`);
+      lines.push(`· ${title}：${typeof outcome.data === 'string' ? outcome.data : '未确认任务结果'}`);
+      if (typeof outcome.data !== 'string' || outcome.data.includes('频繁')) ok = false;
     }
     await ctx.runtime.sleep((0.8 + Math.random() * 0.7) * 1000);
   }
   if (accepted.size) {
     await ctx.runtime.sleep(2000);
     const check = await api.tasks();
-    if (check.resultCode === 0) {
-      const still = (Array.isArray(check.data) ? check.data : []).filter(
-        (task: JsonObject) => accepted.has(task.taskId) && task.isFinish !== 1,
-      );
-      if (still.length) lines.push(`· 复查：${still.length} 个任务状态待刷新`);
+    const updated = check.resultCode === 0 ? parseTasks(check.data) : undefined;
+    if (!updated) {
+      lines.push(`· 任务状态复查失败: ${check.msg || '任务数据无效'}`);
+      ok = false;
+    } else {
+      done = updated.filter(task => accepted.has(String(task.taskId)) && task.status === 1).length;
+      const pending = accepted.size - done;
+      if (pending) lines.push(`· 复查：${pending} 个任务状态待刷新`);
     }
   }
   if (!lines.length) lines.push('任务已全部完成');
-  return { lines, done };
+  return { lines, done, ok };
 }
 
-export async function claimAllSeed(
+interface Credit {
+  id: EntryId;
+  name: string;
+  amount: number;
+}
+
+function parseCredits(data: unknown): Credit[] | undefined {
+  if (!isRecord(data)) return undefined;
+  const entries = data.unreceivedCreditsVOList ?? [];
+  if (!Array.isArray(entries)) return undefined;
+  const credits = new Map<string, Credit>();
+  for (const record of entries) {
+    if (!isRecord(record) || !isEntryId(record.recordId)) return undefined;
+    const amount = nonnegativeInt(record.showNum);
+    if (amount === undefined) return undefined;
+    const id = record.recordId;
+    credits.set(String(id), { id, name: typeof record.showName === 'string' ? record.showName : '', amount });
+  }
+  return Array.from(credits.values());
+}
+
+async function claimAllSeed(
   ctx: ServiceContext,
   api: SeedAPI,
   dryRun: boolean,
-): Promise<{ lines: string[]; got: number }> {
+): Promise<{ lines: string[]; got: number; ok: boolean }> {
   const response = await api.home();
-  if (response.resultCode !== 0) {
-    return {
-      lines: [`待领阳光值获取失败: ${response.resultCode} ${response.msg || ''}`],
-      got: 0,
-    };
+  const records = response.resultCode === 0 ? parseCredits(response.data) : undefined;
+  if (!records) {
+    const reason = response.resultCode === 0 ? '待领记录无效' : `${response.resultCode} ${response.msg}`;
+    return { lines: [`待领阳光值获取失败: ${reason}`], got: 0, ok: false };
   }
-  const records: JsonObject[] = Array.isArray(response.data?.unreceivedCreditsVOList)
-    ? response.data.unreceivedCreditsVOList
-    : [];
-  if (!records.length) return { lines: ['待领阳光值：无'], got: 0 };
-  const total = records.reduce((sum, record) => sum + asInt(record.showNum || 0), 0);
+  if (!records.length) return { lines: ['待领阳光值：无'], got: 0, ok: true };
   if (dryRun) {
-    const names = records
-      .map((record) => `${record.showName}+${record.showNum}`)
-      .join('、');
+    const total = records.reduce((sum, record) => sum + record.amount, 0);
+    const names = records.map(record => `${api.message(record.name, '阳光值')}+${record.amount}`).join('、');
     return {
       lines: [`待领阳光值 ${records.length} 条（共 ${total}）：${names}`],
       got: 0,
+      ok: true,
     };
   }
   const lines: string[] = [];
   let got = 0;
-  for (const record of records) {
-    const result = await api.claim(record.recordId);
-    const name = record.showName || '阳光值';
-    const amount = asInt(record.showNum || 0);
-    if (result.resultCode === 0) {
+  let ok = true;
+  for (const { id, name: rawName, amount } of records) {
+    const name = api.message(rawName, '阳光值');
+    const result = await api.claim(id);
+    if (result.resultCode === 0 && result.data !== false) {
       lines.push(`✓ 领取 ${name} +${amount}`);
       got += amount;
     } else {
-      lines.push(`✗ 领取 ${name} 失败: ${result.msg || result.resultCode}`);
+      lines.push(`✗ 领取 ${name} 失败: ${result.msg || result.resultCode || '领取未确认'}`);
+      ok = false;
+      if (result.resultCode === -516) break;
     }
     await ctx.runtime.sleep(500);
   }
-  return { lines, got };
+  return { lines, got, ok };
 }
 
 export interface SeedOptions {
@@ -433,148 +494,128 @@ export interface SeedOptions {
   notifyResult?: boolean;
 }
 
-export class SeedService {
-  constructor(private readonly ctx: ServiceContext) {}
+interface SeedResult {
+  growth_before: number;
+  growth_after: number | null;
+  task_done: number;
+  claimed: number;
+}
 
-  private async mintTicket(phone: string): Promise<string | undefined> {
-    try {
-      const profile = this.ctx.session.loadProfile(phone.slice(-4));
-      const cookie = await this.ctx.session.mintCookie(profile);
-      if (cookie) this.ctx.logger.child('cmcc_seed').info('已用 autoLogin 现签 coc3_ticket（无需抓包）');
-      return cookie;
-    } catch {
-      return undefined;
-    }
+function trackToken(state: Fields, ticket: string, now: number): { age: number; isNew: boolean } {
+  const fingerprint = sha256Hex(ticket);
+  const first = Number(state.coc3_phone_first_seen);
+  if (state.coc3_phone_hash !== fingerprint || !Number.isFinite(first) || first <= 0 || first > now) {
+    state.coc3_phone_hash = fingerprint;
+    state.coc3_phone_first_seen = now;
+    return { age: 0, isNew: true };
+  }
+  return { age: now - first, isNew: false };
+}
+
+export class SeedService {
+  private readonly log: Logger;
+
+  constructor(private readonly ctx: ServiceContext) {
+    this.log = ctx.logger.child('cmcc_seed');
   }
 
-  async run(cfg: CheckinConfig, options: SeedOptions = {}): Promise<OperationResult> {
-    const log = this.ctx.logger.child('cmcc_seed');
-    const dryRun = Boolean(options.dryRun);
-    const noSign = Boolean(options.noSign);
-    const noClaim = Boolean(options.noClaim);
-    const notifyResult = options.notifyResult !== false;
-    if (!cfg.coc3_ticket && cfg.phone) {
-      cfg.coc3_ticket = (await this.mintTicket(cfg.phone)) || '';
+  private async login(api: SeedAPI, cfg: CheckinConfig): Promise<TicketResult | undefined> {
+    const first = cfg.coc3_ticket ? await api.login(cfg.coc3_ticket) : undefined;
+    if (!cfg.phone || first?.ok || (first && !first.rejected)) return first;
+    const profile = this.ctx.session.profileForConfig(cfg);
+    if (!profile) return first;
+    const ticket = await this.ctx.session.mintCookie(profile, 25, cfg.network_policy || undefined);
+    if (!ticket) {
+      return { ok: false, message: this.ctx.session.lastErrorHint() || '豆苗现签失败', rejected: false };
     }
-    if (!cfg.coc3_ticket) {
-      const message = '未配置 coc3_ticket 且现签失败，跳过 AI豆苗养成记';
-      log.info(message);
+    if (ticket === cfg.coc3_ticket && first) return first;
+    return api.login(ticket);
+  }
+
+  async run(cfg: CheckinConfig, options: SeedOptions = {}): Promise<OperationResult<SeedResult>> {
+    const dryRun = Boolean(options.dryRun);
+    const shouldNotify = options.notifyResult !== false && !dryRun;
+    const failure = async (message: string): Promise<OperationResult<SeedResult>> => {
+      this.log.warn(message);
+      if (shouldNotify) await notify(this.ctx, cfg, 'AI豆苗养成记', `${message}\n手机尾号 ${cfg.tail()}`);
+      return { rc: 1, summary: message, lines: [message] };
+    };
+    if (cfg.phone && !isPhone(cfg.phone)) return failure('手机号格式不正确');
+    this.ctx.store.bindPhone(cfg.phone);
+    const api = new SeedAPI(this.ctx, cfg);
+    const login = await this.login(api, cfg);
+    if (!login) {
+      const message = '未配置 coc3_ticket 或会话模板，跳过 AI豆苗养成记';
+      this.log.info(message);
       return { rc: 0, summary: message, lines: [message] };
     }
-
-    const state = this.ctx.store.seedState(cfg.tail());
-    const api = new SeedAPI(this.ctx, cfg, log);
-    await api.initialize((phone) => this.mintTicket(phone));
-    const tracked = this.trackToken(cfg, state, !dryRun);
-    const age = tracked.age;
-    const authError = await api.authCheck();
-    if (authError) {
-      const message =
-        `coc3_ticket 已失效（${authError}），已服役 ${fmtAge(age)}。` +
-        '重新抓包：Proxyman 过滤 cache_server/api/cache，任选一条请求复制 Cookie 头整串，更新 coc3_ticket';
-      log.warn(message);
-      if (notifyResult) {
-        await notify(this.ctx, cfg, 'AI豆苗养成记', `${message}\n手机尾号 ${cfg.tail()}`);
-      }
-      return { rc: 1, summary: message, lines: [message] };
-    }
+    if (!login.ok) return failure(login.message);
+    const initial = await api.growth();
+    if (!initial.ok) return failure(`豆苗活动接口探测失败: ${initial.message}`);
+    const state = cfg.phone ? this.ctx.store.seedState(cfg.tail()) : {};
+    const now = this.ctx.runtime.now();
+    const { age } = trackToken(state, login.ticket, now);
     if (!dryRun) {
-      state.coc3_phone_last_ok = this.ctx.runtime.now();
-      this.ctx.store.saveSeedState(cfg.tail(), state);
+      state.coc3_phone_last_ok = now;
+      saveSeedState(this.ctx, cfg, state);
     }
     const tokenLine = `coc3_ticket 已服役 ${fmtAge(age)}（token 每次现签）`;
-    log.info(`[凭证] ${tokenLine}`);
-    const growthBefore = await api.growth();
-    const signLine = noSign ? '跳过签到' : await runSeedSign(this.ctx, cfg, api, state, dryRun);
-    const taskResult = await runSeedTasks(this.ctx, api, dryRun);
-    const claimResult = noClaim
-      ? { lines: ['跳过领取'], got: 0 }
+    const sign = options.noSign
+      ? { ok: true, line: '跳过签到' }
+      : await runSeedSign(this.ctx, cfg, api, state, dryRun);
+    const tasks = await runSeedTasks(this.ctx, api, dryRun);
+    const credits = options.noClaim
+      ? { lines: ['跳过领取'], got: 0, ok: true }
       : await claimAllSeed(this.ctx, api, dryRun);
-    const growthAfter = await api.growth();
-    const lagged =
-      !dryRun &&
-      Boolean(claimResult.got) &&
-      growthBefore !== undefined &&
-      growthAfter !== undefined &&
-      growthAfter < growthBefore + claimResult.got;
-    const summary = [
+    const final = dryRun ? initial : await api.growth();
+    const lagged = final.ok && credits.got > 0 && final.value < initial.value + credits.got;
+    const lines = [
       `[凭证] ${tokenLine}`,
-      `[签到] ${signLine}`,
-      ...taskResult.lines,
-      ...claimResult.lines,
-      `[阳光值] ${growthBefore ?? '?'} → ${growthAfter ?? '?'}` +
-        (claimResult.got ? `（本次领取 +${claimResult.got}）` : '') +
+      `[签到] ${sign.line}`,
+      ...tasks.lines,
+      ...credits.lines,
+      `[阳光值] ${initial.value} → ${final.ok ? final.value : '?'}` +
+        (credits.got ? `（本次领取 +${credits.got}）` : '') +
         (lagged ? '（入账延迟，请以活动页余额为准）' : ''),
-    ].join('\n');
-    log.info(summary);
-    if (notifyResult && !dryRun) {
-      await notify(this.ctx, cfg, 'AI豆苗养成记', `${summary}\n手机尾号 ${cfg.tail()}`);
-    }
+    ];
+    if (!final.ok) lines.push(`[阳光值] 复查失败: ${final.message}`);
+    const summary = lines.join('\n');
+    this.log.info(summary);
+    if (shouldNotify) await notify(this.ctx, cfg, 'AI豆苗养成记', `${summary}\n手机尾号 ${cfg.tail()}`);
     return {
-      rc: 0,
+      rc: sign.ok && tasks.ok && credits.ok && final.ok ? 0 : 1,
       summary,
-      lines: summary.split('\n'),
+      lines,
       data: {
-        growth_before: growthBefore ?? null,
-        growth_after: growthAfter ?? null,
-        task_done: taskResult.done,
-        claimed: claimResult.got,
+        growth_before: initial.value,
+        growth_after: final.ok ? final.value : null,
+        task_done: tasks.done,
+        claimed: credits.got,
       },
     };
   }
 
-  async checkAuth(cfg: CheckinConfig): Promise<OperationResult> {
-    const log = this.ctx.logger.child('cmcc_seed');
-    if (!cfg.coc3_ticket) {
-      const message = '未配置 coc3_ticket';
-      log.info(message);
+  async checkAuth(cfg: CheckinConfig): Promise<OperationResult<{ growth: number }>> {
+    const failure = (message: string) => {
+      this.log.warn(message);
       return { rc: 1, summary: message, lines: [message] };
-    }
-    const state = this.ctx.store.seedState(cfg.tail());
-    const api = new SeedAPI(this.ctx, cfg, log);
-    await api.initialize((phone) => this.mintTicket(phone));
-    const tracked = this.trackToken(cfg, state, true);
-    if (!api.tokenFromTicket) {
-      const message = `coc3_ticket 已失效（换签失败），已服役 ${fmtAge(tracked.age)}`;
-      log.warn(message);
-      return { rc: 1, summary: message, lines: [message] };
-    }
-    const validLine =
-      `coc3_ticket 有效，已服役 ${fmtAge(tracked.age)}` +
-      (tracked.isNew ? '（首次使用，从现在开始计时）' : '');
-    log.info(validLine);
-    const error = await api.authCheck();
-    if (error) {
-      const message = `活动接口探测失败: ${error}`;
-      log.warn(message);
-      return { rc: 1, summary: `${validLine}\n${message}`, lines: [validLine, message] };
-    }
-    const growth = await api.growth();
-    const line = `活动接口探测通过，当前阳光值 ${growth ?? '?'}`;
-    log.info(line);
-    return {
-      rc: 0,
-      summary: `${validLine}\n${line}`,
-      lines: [validLine, line],
-      data: { growth: growth ?? null },
     };
-  }
-
-  private trackToken(
-    cfg: CheckinConfig,
-    state: JsonObject,
-    persist: boolean,
-  ): { age: number; isNew: boolean } {
-    const now = this.ctx.runtime.now();
-    const fingerprint = sha256Hex(cfg.coc3_ticket);
-    if (state.coc3_phone_hash !== fingerprint) {
-      state.coc3_phone_hash = fingerprint;
-      state.coc3_phone_first_seen = now;
-      state.coc3_phone_last_ok = null;
-      if (persist) this.ctx.store.saveSeedState(cfg.tail(), state);
-      return { age: 0, isNew: true };
-    }
-    const first = Number(state.coc3_phone_first_seen || now);
-    return { age: Math.max(0, now - first), isNew: false };
+    if (!cfg.coc3_ticket) return failure('未配置 coc3_ticket');
+    if (cfg.phone && !isPhone(cfg.phone)) return failure('手机号格式不正确');
+    this.ctx.store.bindPhone(cfg.phone);
+    const api = new SeedAPI(this.ctx, cfg);
+    const login = await api.login(cfg.coc3_ticket);
+    if (!login.ok) return failure(login.message);
+    const growth = await api.growth();
+    if (!growth.ok) return failure(`活动接口探测失败: ${growth.message}`);
+    const state = cfg.phone ? this.ctx.store.seedState(cfg.tail()) : {};
+    const { age, isNew } = trackToken(state, login.ticket, this.ctx.runtime.now());
+    const lines = [
+      isNew ? 'coc3_ticket 有效' : `coc3_ticket 有效，已服役 ${fmtAge(age)}`,
+      `活动接口探测通过，当前阳光值 ${growth.value}`,
+    ];
+    const summary = lines.join('\n');
+    this.log.info(summary);
+    return { rc: 0, summary, lines, data: { growth: growth.value } };
   }
 }

@@ -1,5 +1,7 @@
+import { decodeUtf8 } from '../core/crypto';
 import { errorMessage } from '../core/errors';
 import { getRuntimeVersion } from '../core/logger';
+import { scriptVariables } from '../core/url';
 import type {
   HeadersMap,
   PersistentStore,
@@ -13,21 +15,23 @@ const PREF_PREFIX = 'cmcc-auto-checkin.v1.';
 
 class QxPersistentStore implements PersistentStore {
   get(key: string): string | undefined {
-    return $prefs.valueForKey(PREF_PREFIX + key);
+    return $prefs.valueForKey(PREF_PREFIX + key) ?? undefined;
   }
 
   set(key: string, value: string): void {
     const ok = $prefs.setValueForKey(value, PREF_PREFIX + key);
-    if (ok === false) throw new Error(`Quantumult X 持久化失败: ${key}`);
+    if (ok === false) throw new Error('Quantumult X 持久化失败');
   }
 
   remove(key: string): void {
-    $prefs.removeValueForKey(PREF_PREFIX + key);
+    if ($prefs.removeValueForKey(PREF_PREFIX + key) === false && this.get(key) !== undefined) {
+      throw new Error('Quantumult X 删除数据失败');
+    }
   }
 }
 
-function normalizeHeaders(raw: Record<string, any> | undefined): HeadersMap {
-  const headers: HeadersMap = {};
+function normalizeHeaders(raw: Record<string, unknown> | undefined): HeadersMap {
+  const headers: HeadersMap = Object.create(null);
   if (!raw || typeof raw !== 'object') return headers;
   for (const key of Object.keys(raw)) {
     const value = raw[key];
@@ -56,12 +60,12 @@ class QxTransport implements Transport {
       (response) => ({
         statusCode: Number(response.statusCode || 0),
         headers: normalizeHeaders(response.headers),
-        body: response.body === undefined || response.body === null ? '' : String(response.body),
+        body: response.body || (response.bodyBytes ? decodeUtf8(new Uint8Array(response.bodyBytes)) : ''),
       }),
       (reason: unknown) => {
         const detail =
           reason && typeof reason === 'object' && 'error' in reason
-            ? String((reason as { error?: unknown }).error)
+            ? errorMessage(reason.error)
             : errorMessage(reason);
         throw new Error(detail || 'Quantumult X 网络请求失败');
       },
@@ -70,26 +74,12 @@ class QxTransport implements Transport {
 }
 
 function environmentVariables(environment: QxEnvironment): Record<string, string> {
-  const variables: Record<string, string> = {};
   const sourcePath = String(environment.sourcePath || '');
   const hashAt = sourcePath.indexOf('#');
-  if (hashAt >= 0) {
-    for (const pair of sourcePath.slice(hashAt + 1).split('&')) {
-      const equals = pair.indexOf('=');
-      if (equals <= 0) continue;
-      const decode = (value: string): string => {
-        try {
-          return decodeURIComponent(value);
-        } catch {
-          return value;
-        }
-      };
-      variables[decode(pair.slice(0, equals))] = decode(pair.slice(equals + 1));
-    }
-  }
+  const variables = scriptVariables(hashAt >= 0 ? sourcePath.slice(hashAt + 1) : '');
   if (environment.variables && typeof environment.variables === 'object') {
-    for (const key of Object.keys(environment.variables)) {
-      variables[key] = String(environment.variables[key]);
+    for (const [key, value] of Object.entries(environment.variables)) {
+      if (typeof value === 'string' && value.trim()) variables[key] = value;
     }
   }
   return variables;
@@ -122,8 +112,4 @@ export function createQxRuntime(): Runtime {
       $notify(String(title), String(subtitle), String(message));
     },
   };
-}
-
-export function currentQxRequest(): QxRequest {
-  return $request;
 }

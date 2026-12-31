@@ -127,7 +127,7 @@ export class SignService {
         statusData = await queryMarkStatus(client, referer);
         break;
       } catch (error) {
-        if (!(error instanceof PermissionDeniedError) || attempt === 2) throw error;
+        if (!(error instanceof PermissionDeniedError) || this.ctx.loginDead.message || attempt === 2) throw error;
         this.log.warn(`会话异常(${errorMessage(error)})，重建后重试`);
       }
     }

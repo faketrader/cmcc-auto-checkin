@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { feeAesEncrypt } from '../src/services/fee';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const bundle = fs.readFileSync(path.join(root, 'dist/quanx-backend.js'), 'utf8');
@@ -206,4 +207,60 @@ test('built bundle reads the optional access token from the Quantumult X script 
   );
   assert.equal(allowed.status, 'HTTP/1.1 200 OK');
   assert.equal(JSON.parse(allowed.body).ok, true);
+});
+
+test('empty QX variables cannot disable a token from the script URL', async () => {
+  const prefs = new Map<string, string>();
+  const offline = async () => { throw new Error('unexpected network request'); };
+  const environment = {
+    sourcePath: 'dist/backend.js#token=' + encodeURIComponent('a+b&c'),
+    variables: { token: '' },
+  };
+  const path = '/checkin/v1/health';
+  const denied = await runQxRequest({ path }, prefs, offline, environment);
+  assert.match(denied.status, /401/);
+  const allowed = await runQxRequest({ path, headers: { 'X-Backend-Token': 'a+b&c' } }, prefs, offline, environment);
+  assert.match(allowed.status, /200/);
+});
+
+test('QX preserves UTF-8 bodyBytes and rejects undecodable writes before changing state', async () => {
+  const path = '/checkin/v1/config';
+  const offline = async () => { throw new Error('unexpected network request'); };
+  const prefs = new Map<string, string>();
+  const bad = await runQxRequest({ path, bodyBytes: Uint8Array.of(255).buffer }, prefs, offline);
+  assert.match(bad.status, /400/);
+  assert.equal(prefs.size, 0);
+  const bodyBytes = new TextEncoder().encode(JSON.stringify({
+    account: 'bytes', phone: '15100000000', network_policy: '直连',
+  })).buffer;
+  const saved = await runQxRequest({ path, bodyBytes }, prefs, offline);
+  assert.equal(JSON.parse(saved.body).config.network_policy, '直连');
+  assert.equal(JSON.parse(saved.body).account, 'bytes');
+  const result = await runQxRequest({
+    path: '/checkin/v1/accounts/delete', body: '{"account":"bytes"}',
+  }, prefs, offline);
+  assert.equal(JSON.parse(result.body).deleted, true);
+});
+
+test('QX fee preview accepts the fee cookie alone and decodes binary transport bodies', async () => {
+  const outParam = feeAesEncrypt(JSON.stringify({ realBalanceFee: '0.00', realFee: 0 }));
+  const bodyBytes = new TextEncoder().encode(JSON.stringify({ retCode: '000000', data: { outParam } })).buffer;
+  let calls = 0;
+  const result = await runQxRequest({
+    path: '/checkin/v1/fee',
+    body: JSON.stringify({ dry_run: true, config: {
+      phone: '15100000000', fee_session_cookie: 'test', network_policy: 'direct',
+      bark_url: 'https://push.example.test/key',
+    } }),
+  }, new Map(), async request => {
+    calls++;
+    assert.equal(request.method, 'GET');
+    assert.deepEqual(request.opts, {
+      redirection: false, 'skip-cert-verify': false, 'auto-cookie': false, policy: 'direct',
+    });
+    return { statusCode: 200, bodyBytes };
+  });
+  assert.equal(calls, 1);
+  assert.equal(JSON.parse(result.body).ok, true);
+  assert.equal(JSON.parse(result.body).data.real_balance_fee, '0.00');
 });

@@ -1,24 +1,28 @@
 import type { HttpResponse } from '../core/http';
-import { HttpClient as HttpClientImpl, headerValues } from '../core/http';
-import { CheckinConfig, type EnvMap } from '../core/config';
+import { HttpClient } from '../core/http';
+import type { CheckinConfig } from '../core/config';
 import {
   aesCbcDecrypt,
   aesCbcEncrypt,
   base64DecodeBytes,
   base64EncodeBytes,
+  decodeEncryptedJson,
   decodeUtf8,
   encodeUtf8,
   md5Hex,
   randomInt,
   uuidV4,
 } from '../core/crypto';
-import { errorMessage, UsageError } from '../core/errors';
+import { AppError, errorMessage, safeMessage, UsageError } from '../core/errors';
 import { formatFixed } from '../core/format';
 import type { Logger } from '../core/logger';
-import type { MemoryStore } from '../core/state';
-import { StateRepository, phoneTail4 } from '../core/state';
-import type { JsonObject, Runtime } from '../core/types';
+import { StateRepository, isPhone, type MemoryStore } from '../core/state';
+import { isRecord, type JsonObject, type Runtime } from '../core/types';
+import { formatCnDateTime } from '../core/time';
 import { parseUrl } from '../core/url';
+import { isLoginPath, LOGIN_HOST, parseProfile, REFRESH_PATH, type SessionProfile } from './profile';
+
+export { REFRESH_PATH };
 
 export const SALT = 'Leadeon/SecurityOrganization';
 export const REQ_KEY = encodeUtf8('tVkdaRWRY0ZkV1Vr');
@@ -27,7 +31,7 @@ export const RESP_KEY = encodeUtf8('RYV0hCV1lV25KYVJ');
 export const TOK_KEY = encodeUtf8('bAIgvwAuA4tbDr9d');
 export const TOK_IV = encodeUtf8('9791027341711819');
 export const SESSION_UA = 'ChinaMobile/12.5.5 (iPhone; iOS 26.7.1; Scale/3.00)';
-export const REFRESH_PATH = '/biz-orange/LN/uamonekeylogin/autoLogin';
+
 
 export const DEAD_CODES: Record<string, [string, string]> = {
   '410000': ['会话空闲超时', '请重新冷启动抓包后用 --har 导入'],
@@ -62,52 +66,18 @@ export const RISK_SILENCE: Record<string, number> = {
 export const DEAD_BACKOFF_AFTER = 3;
 export const DEAD_BACKOFF = 6 * 3600;
 
-function strictDecryptRaw(key: Uint8Array, iv: Uint8Array, bytes: Uint8Array): Uint8Array {
-  return aesCbcDecrypt(key, iv, bytes);
-}
-
 export function encryptBody(plain: string): string {
   return base64EncodeBytes(aesCbcEncrypt(REQ_KEY, REQ_IV, encodeUtf8(plain)));
 }
 
 export function decryptResponse(raw: string | Uint8Array): JsonObject | null {
-  let text = typeof raw === 'string' ? raw.trim() : decodeUtf8(raw, true).trim();
-  for (let round = 0; round < 2; round++) {
-    let plain = '';
-    try {
-      const first = base64DecodeBytes(text);
-      const candidates: Uint8Array[] = [first];
-      try {
-        const innerText = decodeUtf8(first);
-        if (innerText && /^[A-Za-z0-9+/=\s]+$/.test(innerText)) {
-          candidates.push(base64DecodeBytes(innerText));
-        }
-      } catch {
-        // Single-layer ciphertext is binary, not printable Base64 text.
-      }
-      for (const encrypted of candidates) {
-        try {
-          plain = decodeUtf8(strictDecryptRaw(RESP_KEY, REQ_IV, encrypted));
-          if (plain.startsWith('{')) {
-            return JSON.parse(plain) as JsonObject;
-          }
-        } catch {
-          // Try the next Base64 layer.
-        }
-      }
-    } catch {
-      return null;
-    }
-    if (!plain) return null;
-    text = plain;
-  }
-  return null;
+  return decodeEncryptedJson(raw, RESP_KEY, REQ_IV);
 }
 
 export function jsessionidOf(cookie: string): string {
-  const match = /JSESSIONID=([^;]+)/.exec(cookie);
-  if (!match) throw new Error('Cookie 里没有 JSESSIONID');
-  return match[1] as string;
+  const match = /(?:^|[;,]\s*)JSESSIONID=([^;,\s]+)/.exec(cookie);
+  if (!match?.[1]) throw new Error('Cookie 里没有 JSESSIONID');
+  return match[1];
 }
 
 export interface SignedHeaders extends Record<string, string> {
@@ -154,15 +124,31 @@ export function buildSessionHeaders(
   };
 }
 
-function rawCookieHeader(response: HttpResponse): string {
-  const values = headerValues(response.headers, 'set-cookie');
-  if (!values.length) return '';
-  return values.join('; ');
+type RefreshResult = {
+  ok: true;
+  retCode: '000000';
+  cookie: string;
+  validityTerm?: number;
+  province?: string;
+  city?: string;
+} | {
+  ok: false;
+  reason: string;
+  retCode?: string;
+  retDesc?: string;
+  dead?: boolean;
+};
+
+interface RefreshOptions {
+  timeout?: number;
+  force?: boolean;
+  policy?: string;
 }
 
 export class SessionService {
   readonly store: StateRepository;
-  private lastErrorState: JsonObject = {};
+  private lastErrorState: { retCode?: string; retDesc?: string } = {};
+  private readonly volatileMint = new Map<string, JsonObject>();
 
   constructor(
     readonly runtime: Runtime,
@@ -179,125 +165,112 @@ export class SessionService {
   lastErrorHint(): string {
     const code = String(this.lastErrorState.retCode || '');
     const desc = String(this.lastErrorState.retDesc || '');
-    if (code in RISK_SILENCE) return `autoLogin 失败（${code} ${desc}），已暂停重试`;
+    if (Object.prototype.hasOwnProperty.call(RISK_SILENCE, code)) return `autoLogin 风控（${code} ${desc}），已暂停重试`;
     return desc ? `autoLogin 失败：${desc}` : '';
   }
 
-  lastError(): JsonObject {
-    return { ...this.lastErrorState };
-  }
-
-  loadProfileFromHar(harValue: string | JsonObject): JsonObject {
-    let har: JsonObject;
-    try {
-      har = typeof harValue === 'string' ? (JSON.parse(harValue) as JsonObject) : harValue;
-    } catch {
-      throw new UsageError('HAR 不是合法 JSON');
+  loadProfileFromHar(harValue: unknown, expectedPhone?: string): SessionProfile {
+    if (expectedPhone && !isPhone(expectedPhone) && !/^\d{4}$/.test(expectedPhone)) {
+      throw new UsageError('请使用完整手机号或四位尾号');
     }
-    const entries = har?.log?.entries;
-    if (!Array.isArray(entries)) throw new UsageError('HAR 缺少 log.entries');
-    const candidates: Array<{ priority: number; profile: JsonObject }> = [];
-    for (const entry of entries) {
-      const req = entry?.request;
-      if (!req) continue;
-      const headerMap: Record<string, string> = {};
-      for (const h of req.headers || []) {
-        if (h && h.name) headerMap[String(h.name).toLowerCase()] = String(h.value || '');
-      }
-      const body = String(req.postData?.text || '');
-      if (!headerMap['x-token'] || !body) continue;
-      let template: JsonObject;
+    let har: unknown = harValue;
+    if (typeof harValue === 'string') {
       try {
-        const plain = decodeUtf8(
-          aesCbcDecrypt(REQ_KEY, REQ_IV, base64DecodeBytes(body)),
-        );
-        template = JSON.parse(plain) as JsonObject;
+        har = JSON.parse(harValue);
       } catch {
-        continue;
+        throw new UsageError('HAR 不是合法 JSON');
       }
-      if (!template.xk) continue;
-      const rawUrl = String(req.url || '');
-      const isAutoLogin = rawUrl.replace(/\/+$/, '').endsWith('/autoLogin');
-      let cookie = headerMap.cookie || '';
-      if (!cookie && Array.isArray(req.cookies)) {
-        cookie = req.cookies
-          .filter((item: JsonObject) => item && item.name)
-          .map((item: JsonObject) => `${item.name}=${item.value}`)
-          .join('; ');
-      }
-      candidates.push({
-        priority: isAutoLogin ? 0 : 1,
-        profile: {
-          url: isAutoLogin
-            ? rawUrl
-            : `https://client.app.coc.10086.cn${REFRESH_PATH}`,
-          cookie,
-          template,
-          xk: template.xk,
-          phone: String(template.tel || ''),
-          captured_at: entry.startedDateTime,
-        },
-      });
     }
-    if (!candidates.length) {
-      const anyBody = entries.some((entry: JsonObject) => Boolean(entry?.request?.postData?.text));
-      if (!anyBody) {
-        throw new UsageError(
-          '该 HAR 只有 CONNECT 隧道（HTTPS 未解密），取不到请求体：抓包工具需对该域名开启 SSL Proxying，并在手机上安装/信任其根证书后重抓',
-        );
-      }
-      throw new UsageError('HAR 里没找到可解的 biz-orange 加密请求（需带 x-token 与 cookie）');
+    if (!isRecord(har) || !isRecord(har.log) || !Array.isArray(har.log.entries)) {
+      throw new UsageError('HAR 缺少 log.entries');
     }
-    candidates.sort((a, b) => a.priority - b.priority);
-    return candidates[0]?.profile as JsonObject;
+    const preferred = new Map<string, SessionProfile>();
+    const fallback = new Map<string, SessionProfile>();
+    let hasBody = false;
+    for (const entry of har.log.entries) {
+      if (!isRecord(entry) || !isRecord(entry.request)) continue;
+      const request = entry.request;
+      const text = isRecord(request.postData) ? request.postData.text : undefined;
+      if (typeof text !== 'string' || !text) continue;
+      hasBody = true;
+      if (typeof request.url !== 'string' || !Array.isArray(request.headers)) continue;
+      const headers = new Map<string, string>();
+      for (const header of request.headers) {
+        if (isRecord(header) && typeof header.name === 'string' && typeof header.value === 'string') {
+          headers.set(header.name.toLowerCase(), header.value);
+        }
+      }
+      if (!headers.get('x-token')) continue;
+      try {
+        const url = parseUrl(request.url);
+        if (url.scheme !== 'https' || (url.port && url.port !== '443') ||
+            ![LOGIN_HOST, 'clientaccess.10086.cn'].includes(url.hostname)) continue;
+        const login = isLoginPath(url.pathname);
+        if (login && url.hostname !== LOGIN_HOST) continue;
+        const plain = decodeUtf8(aesCbcDecrypt(REQ_KEY, REQ_IV, base64DecodeBytes(text)));
+        const template: unknown = JSON.parse(plain);
+        let cookie = headers.get('cookie') || '';
+        if (!cookie && Array.isArray(request.cookies)) {
+          cookie = request.cookies.filter(isRecord)
+            .filter((c) => typeof c.name === 'string' && typeof c.value === 'string')
+            .map((c) => `${c.name}=${c.value}`).join('; ');
+        }
+        const profile = parseProfile({
+          url: login ? request.url : undefined,
+          template, cookie, captured_at: entry.startedDateTime,
+        });
+        if (expectedPhone && !profile.phone.endsWith(expectedPhone)) continue;
+        (login ? preferred : fallback).set(profile.phone, profile);
+      } catch {
+        // A HAR commonly includes unrelated bodies and incomplete requests.
+      }
+    }
+    const candidates = preferred.size ? preferred : fallback;
+    if (candidates.size > 1) throw new UsageError('HAR 含多个账号，请指定手机号或已绑定的账号');
+    const [selected] = candidates.values();
+    if (selected) return selected;
+    if (!hasBody) throw new UsageError('HAR 只有 CONNECT 隧道，缺少请求体');
+    throw new UsageError('HAR 未找到与账号匹配的有效移动登录请求');
   }
 
-  loadProfile(phoneHint = ''): JsonObject {
-    const tails = this.store.profileTails();
-    let candidates = tails;
-    if (phoneHint) {
-      const tail = phoneTail4(phoneHint);
-      candidates = tails.filter((item) => item === tail || item.endsWith(tail.slice(-4)));
+  loadProfile(phoneHint = ''): SessionProfile {
+    if (phoneHint && !/^\d{4}$/.test(phoneHint) && !isPhone(phoneHint)) {
+      throw new UsageError('请使用完整手机号或四位尾号');
     }
-    const available = candidates
-      .map((tail) => ({ tail, profile: this.store.profile(tail) }))
-      .filter((item) => item.profile) as Array<{ tail: string; profile: JsonObject }>;
-    if (!available.length) throw new UsageError('没有 profile，先用 /session/import 导入抓包 HAR');
-    if (available.length > 1 && !phoneHint) {
-      throw new UsageError(`有多个 profile（${available.map((item) => item.tail).join(', ')}），请指定手机尾号`);
+    const available = this.store.profiles(phoneHint);
+    if (!available[0]) throw new UsageError('没有 profile，先用 /session/import 导入抓包 HAR');
+    if (available.length > 1) {
+      throw new AppError('存在多个 profile，请指定无重复的手机尾号或完整手机号', 'AMBIGUOUS_PHONE', 409);
     }
-    return available[0]?.profile as JsonObject;
+    return parseProfile(available[0]);
   }
 
-  saveProfile(profile: JsonObject): string {
-    return this.store.saveProfile(profile);
+  saveProfile(profile: unknown): string {
+    return this.store.saveProfile(parseProfile(profile));
   }
 
-  profileForConfig(cfg: CheckinConfig): JsonObject | undefined {
-    const tail = phoneTail4(cfg.phone);
-    let profile = this.store.profile(tail);
-    if (!profile && cfg.session_template && Object.keys(cfg.session_template).length) {
-      profile = {
-        url: `https://client.app.coc.10086.cn${REFRESH_PATH}`,
-        cookie: '',
-        template: cfg.session_template,
-        xk: cfg.session_template.xk || '',
-        phone: cfg.phone,
-      };
-    }
-    return profile;
+  profileForConfig(cfg: CheckinConfig): SessionProfile | undefined {
+    this.store.bindPhone(cfg.phone);
+    const existing = cfg.phone ? this.store.profile(cfg.tail()) : undefined;
+    if (existing) return parseProfile(existing);
+    if (!Object.keys(cfg.session_template).length) return undefined;
+    return parseProfile({ template: cfg.session_template, phone: cfg.phone });
   }
 
   mintState(phone: string): JsonObject {
-    return this.store.mint(phoneTail4(phone));
+    if (!isPhone(phone)) throw new UsageError('读取登录状态需要完整手机号');
+    this.store.bindPhone(phone);
+    return this.volatileMint.get(phone) ?? this.store.mint(phone.slice(-4));
   }
 
   saveMint(phone: string, fields: JsonObject): JsonObject {
-    const tail = phoneTail4(phone);
-    const state = { ...this.store.mint(tail), ...fields };
+    const tail = phone.slice(-4);
+    const state = { ...this.mintState(phone), ...fields };
     try {
       this.store.saveMint(tail, state);
+      this.volatileMint.delete(phone);
     } catch (error) {
+      this.volatileMint.set(phone, state);
       this.logger.warn(`现签状态写入失败（继续使用当前会话）: ${errorMessage(error)}`);
     }
     return state;
@@ -336,8 +309,9 @@ export class SessionService {
     }
   }
 
-  invalidateMinted(phone: string): void {
+  invalidateMinted(phone: string, rejectedCookie?: string): void {
     const state = this.mintState(phone);
+    if (rejectedCookie !== undefined && state.cookie !== rejectedCookie) return;
     const streak = Number(state.dead_streak || 0) + 1;
     if (streak >= DEAD_BACKOFF_AFTER) {
       const now = this.now();
@@ -377,7 +351,7 @@ export class SessionService {
 
   recordRisk(phone: string, code: string): void {
     const silence = RISK_SILENCE[code];
-    if (!silence) return;
+    if (typeof silence !== 'number' || !silence) return;
     const now = this.now();
     this.saveMint(phone, {
       cookie: '',
@@ -390,148 +364,96 @@ export class SessionService {
     );
   }
 
-  async mintCookie(profile: JsonObject, timeout = 25): Promise<string | undefined> {
-    const phone = String(profile.phone || '');
-    const now = this.now();
-    const cached = this.reusableCookie(phone, now);
-    if (cached) return cached;
-    const reason = this.mintBlockedReason(phone, now);
-    if (reason) {
-      this.logger.info(`跳过现签：${reason}`);
-      this.lastErrorState = { retCode: '', retDesc: reason };
+  async mintCookie(input: JsonObject, timeout = 25, policy?: string): Promise<string | undefined> {
+    const profile = parseProfile(input);
+    const cached = this.reusableCookie(profile.phone);
+    if (cached) {
+      this.lastErrorState = {};
+      return cached;
+    }
+    const result = await this.renew(profile, { timeout, policy }, false);
+    if (!result.ok) {
+      this.logger.warn(result.reason);
       return undefined;
     }
-
-    const url = String(profile.url || `https://client.app.coc.10086.cn${REFRESH_PATH}`);
-    const plain = JSON.stringify(profile.template || {});
-    const placeholder = `JSESSIONID=${uuidV4()}; UID=placeholder`;
-    const headers = buildSessionHeaders(url, plain, placeholder, String(profile.xk || ''));
-    const client = new HttpClientImpl(this.runtime);
-    this.saveMint(phone, { ts: this.now() });
-    let response: HttpResponse;
-    try {
-      response = await client.post(url, {
-        headers,
-        body: encryptBody(plain),
-        timeoutMs: timeout * 1000,
-      });
-    } catch (error) {
-      const desc = `网络异常: ${errorMessage(error)}`;
-      this.lastErrorState = { retCode: '', retDesc: desc };
-      this.logger.warn(`现签会话网络异常: ${errorMessage(error)}`);
-      return undefined;
-    }
-    const resp = decryptResponse(response.body);
-    if (!resp || String(resp.retCode) !== '000000') {
-      const code = String(resp?.retCode || '');
-      const desc = String(resp?.retDesc || '');
-      this.lastErrorState = { retCode: code, retDesc: desc };
-      this.logger.warn(`现签会话失败: ${code} ${desc || response.body.slice(0, 60)}`);
-      if (code) this.recordRisk(phone, code);
-      return undefined;
-    }
-    let cookie = client.cookies.headerFor(url, this.now() * 1000);
-    if (!cookie) cookie = rawCookieHeader(response);
-    this.lastErrorState = {};
-    if (cookie) this.recordMintOk(phone, cookie);
-    return cookie || undefined;
+    return result.cookie;
   }
 
-  async refresh(
-    profile: JsonObject,
-    options: {
-      timeout?: number;
-      force?: boolean;
-      configPath?: string;
-    } = {},
-  ): Promise<JsonObject> {
-    const timeout = options.timeout ?? 25;
-    const force = Boolean(options.force);
-    const phone = String(profile.phone || '');
-    const reason = force ? '' : this.mintBlockedReason(phone);
-    if (reason) {
-      return {
-        ok: false,
-        reason: `跳过现签：${reason}（确需换会话请传 force=true）`,
-      };
+  async refresh(input: JsonObject, options: RefreshOptions = {}): Promise<RefreshResult> {
+    const profile = parseProfile(input);
+    const result = await this.renew(profile, options, true);
+    if (result.ok) {
+      profile.cookie = result.cookie;
+      profile.validity_term = result.validityTerm;
+      profile.saved_at = this.now();
+      this.saveProfile(profile);
+      Object.assign(input, profile);
     }
+    return result;
+  }
 
-    const url = String(profile.url || `https://client.app.coc.10086.cn${REFRESH_PATH}`);
-    const plain = JSON.stringify(profile.template || {});
-    let cookie = String(profile.cookie || '');
-    if (!/JSESSIONID=/.test(cookie)) cookie = `JSESSIONID=${uuidV4()}; UID=placeholder`;
-    const headers = buildSessionHeaders(url, plain, cookie, String(profile.xk || ''));
-    const client = new HttpClientImpl(this.runtime);
-    this.saveMint(phone, { ts: this.now() });
+  private async renew(
+    profile: SessionProfile,
+    { timeout = 25, policy, force = false }: RefreshOptions,
+    reuseProfileCookie: boolean,
+  ): Promise<RefreshResult> {
+    if (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout * 1000 > 0x7fffffff) {
+      throw new UsageError('timeout 应为有效的正整数秒数');
+    }
+    const { url, phone, template, xk } = profile;
+    const fail = (reason: string, code?: string, desc?: string): RefreshResult => {
+      this.lastErrorState = { retCode: code, retDesc: desc || reason };
+      return { ok: false, reason, retCode: code, retDesc: desc,
+        dead: code ? Object.prototype.hasOwnProperty.call(DEAD_CODES, code) : false };
+    };
+    const blocked = this.mintBlockedReason(phone);
+    if (blocked && !force) return fail(`跳过现签：${blocked}`);
+
+    const plain = JSON.stringify(template);
+    const cookie = reuseProfileCookie && /(?:^|[;,]\s*)JSESSIONID=[^;,\s]+/.test(profile.cookie)
+      ? profile.cookie : `JSESSIONID=${uuidV4()}; UID=placeholder`;
+    const headers = buildSessionHeaders(url, plain, cookie, xk, this.now());
+    const client = new HttpClient(this.runtime, { policy });
+    // Record the attempt without extending the lifetime of an older cookie.
+    this.saveMint(phone, { cookie: '', ts: this.now() });
     let response: HttpResponse;
     try {
       response = await client.post(url, {
-        headers,
-        body: encryptBody(plain),
-        timeoutMs: timeout * 1000,
+        headers, body: encryptBody(plain), timeoutMs: timeout * 1000, allowRedirects: false,
       });
     } catch (error) {
-      return { ok: false, reason: `网络异常: ${errorMessage(error)}` };
+      return fail(`网络异常: ${errorMessage(error)}`);
     }
-    if (response.statusCode === 403) {
-      return {
-        ok: false,
-        reason: '网关 403：xs/xk/x-qen/cv 校验失败，或出口 IP 被拒',
-      };
-    }
+    if (response.statusCode !== 200) return fail(`会话网关返回 HTTP ${response.statusCode}`);
     const resp = decryptResponse(response.body);
-    if (!resp) {
-      return {
-        ok: false,
-        reason: `响应无法解密: ${JSON.stringify(response.body.slice(0, 80))}`,
-      };
-    }
-    const code = String(resp.retCode);
+    if (!resp) return fail('会话响应无法解密');
+    const code = String(resp.retCode ?? '');
     if (code !== '000000') {
       this.recordRisk(phone, code);
-      return {
-        ok: false,
-        retCode: code,
-        retDesc: resp.retDesc || '',
-        dead: code in DEAD_CODES,
-      };
+      const desc = typeof resp.retDesc === 'string' ? safeMessage(resp.retDesc) : '';
+      return fail(`现签会话失败: ${code} ${desc}`.trim(), code, desc);
     }
-    const body = (resp.rspBody || {}) as JsonObject;
-    const validity = body.validityTerm;
-    let newCookie = client.cookies.headerFor(url, this.now() * 1000);
-    if (!newCookie) newCookie = rawCookieHeader(response);
-    if (newCookie) {
-      profile.cookie = newCookie;
-      profile.validity_term = validity;
-      profile.saved_at = this.now();
-      this.saveProfile(profile);
-      this.recordMintOk(phone, newCookie);
-      this.lastErrorState = {};
-    }
+    const newCookie = client.cookies.headerFor(url, this.now() * 1000);
+    if (!/(?:^|;\s*)JSESSIONID=[^;,\s]+/.test(newCookie)) return fail('未取得有效的会话 Cookie');
+    const body = isRecord(resp.rspBody) ? resp.rspBody : {};
+    const validity = Number(body.validityTerm);
+    this.recordMintOk(phone, newCookie);
+    this.lastErrorState = {};
     return {
       ok: true,
-      retCode: code,
-      validityTerm: validity,
+      retCode: '000000',
+      validityTerm: Number.isFinite(validity) && validity > 0 ? validity : undefined,
       cookie: newCookie,
-      province: body.provinceName,
-      city: body.cityName,
+      province: typeof body.provinceName === 'string' ? body.provinceName : undefined,
+      city: typeof body.cityName === 'string' ? body.cityName : undefined,
     };
   }
 
   describe(profile: JsonObject): string {
-    const validity = profile.validity_term;
-    if (!validity) return '有效期未知（尚未续期过）';
-    const seconds = Math.trunc(Number(validity) / 1000);
+    const seconds = Number(profile.validity_term) / 1000;
+    if (!(seconds > 0 && seconds < 8.64e12)) return '有效期未知（尚未续期过）';
     const left = (seconds - this.now()) / 86400;
-    let formatted = '';
-    if (Number.isFinite(seconds)) {
-      const d = new Date(seconds * 1000);
-      formatted =
-        `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-` +
-        `${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:` +
-        `${String(d.getMinutes()).padStart(2, '0')}`;
-    }
-    return `会话有效期至 ${formatted}（剩 ${formatFixed(left, 1)} 天）`;
+    return `会话有效期至 ${formatCnDateTime(seconds).slice(0, 16)}（剩 ${formatFixed(left, 1)} 天）`;
   }
 
   selfTest(store?: MemoryStore): string {
@@ -654,18 +576,4 @@ export class SessionService {
     assert(service.reusableCookie(phone) === undefined, '应清除匹配的失效会话');
     assert(service.mintBlockedReason(phone).includes('不足'), '清理后仍应保留冷却');
   }
-}
-
-export interface SessionSummaryOptions {
-  env?: EnvMap;
-}
-
-export function sessionFromConfig(cfg: CheckinConfig): JsonObject {
-  return {
-    url: `https://client.app.coc.10086.cn${REFRESH_PATH}`,
-    cookie: '',
-    template: cfg.session_template || {},
-    xk: cfg.session_template?.xk || '',
-    phone: cfg.phone,
-  };
 }

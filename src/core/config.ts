@@ -1,5 +1,6 @@
-import { UsageError } from './errors';
-import type { AccountConfig, PersistentStore, Runtime } from './types';
+import { AppError, UsageError } from './errors';
+import { isPhone } from './state';
+import { isRecord, type AccountConfig, type PersistentStore, type Runtime } from './types';
 
 export const DEFAULTS = {
   province_code: '731',
@@ -14,178 +15,181 @@ export const DEFAULTS = {
 };
 
 export type EnvMap = Record<string, string | undefined>;
+type ConfigOptions = { account?: string; configPath?: string; env?: EnvMap; entryUrl?: string };
+type SavedAccount = { account: string; raw: AccountConfig };
+
+const TEXT_FIELDS = [
+  'account', 'phone', 'app_token', 'province_code', 'city_code', 'carrier_operator',
+  'app_version_code', 'activity_id', 'channel_id', 'serverchan_sendkey', 'bark_url',
+  'coc3_ticket', 'coc3_channel', 'coc3_wtac', 'fee_session_cookie', 'fee_prov_code',
+  'jwt', 'network_policy',
+] as const satisfies readonly (keyof AccountConfig)[];
+export const CONFIG_FIELDS = [...TEXT_FIELDS, 'quanx_notify', 'session_template'] as const;
+const NUMERIC_CODES = new Set(['phone', 'province_code', 'city_code', 'carrier_operator',
+  'activity_id', 'fee_prov_code']);
+const SECRET_FIELDS = new Set(['app_token', 'coc3_ticket', 'fee_session_cookie', 'jwt',
+  'session_template', 'serverchan_sendkey', 'bark_url']);
+
+export function accountName(value: unknown): string {
+  if (value == null || value === '') return 'default';
+  if (typeof value !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(value.trim())) {
+    throw new UsageError('账号标识仅允许字母、数字、点、下划线和连字符，最长 64 个字符');
+  }
+  return value.trim();
+}
+
+export function accountFromConfig(raw: AccountConfig, requested?: unknown): string {
+  if (requested != null && requested !== '') return accountName(requested);
+  if (raw.account) return accountName(raw.account);
+  return raw.phone ? `phone-${String(raw.phone).slice(-4)}` : 'default';
+}
+
+// Import only configuration data. Request controls and unrecognised keys must
+// never become instance properties or appear in the public account summary.
+export function parseAccountConfig(value: unknown): AccountConfig {
+  if (!isRecord(value)) throw new UsageError('config 必须是 JSON 对象');
+  const parsed: AccountConfig = {};
+  for (const key of TEXT_FIELDS) {
+    let field = value[key];
+    if (field === undefined) continue;
+    if (NUMERIC_CODES.has(key) && Number.isSafeInteger(field)) field = String(field);
+    if (typeof field !== 'string' || /[\r\n\0]/.test(field)) {
+      throw new UsageError(`配置项 ${key} 应为单行文本`);
+    }
+    parsed[key] = field.trim();
+  }
+  if (parsed.account) parsed.account = accountName(parsed.account);
+  if (parsed.phone && !isPhone(parsed.phone)) throw new UsageError('手机号格式不正确');
+  if (value.quanx_notify !== undefined) {
+    if (typeof value.quanx_notify !== 'boolean') throw new UsageError('quanx_notify 应为布尔值');
+    parsed.quanx_notify = value.quanx_notify;
+  }
+  if (value.session_template !== undefined) {
+    if (!isRecord(value.session_template)) throw new UsageError('session_template 应为 JSON 对象');
+    parsed.session_template = value.session_template;
+    if (parsed.phone && parsed.session_template.tel && String(parsed.session_template.tel) !== parsed.phone) {
+      throw new UsageError('会话模板手机号与账号不一致');
+    }
+  }
+  return parsed;
+}
+
+function readTemplate(raw: AccountConfig, env: EnvMap): Record<string, unknown> {
+  if (!env.CMCC_SESSION_TEMPLATE) return raw.session_template ?? {};
+  let value: unknown;
+  try {
+    value = JSON.parse(env.CMCC_SESSION_TEMPLATE);
+  } catch {
+    throw new UsageError('CMCC_SESSION_TEMPLATE 不是合法 JSON');
+  }
+  if (!isRecord(value)) throw new UsageError('CMCC_SESSION_TEMPLATE 应为 JSON 对象');
+  return value;
+}
 
 export class CheckinConfig implements AccountConfig {
-  [key: string]: any;
-
   readonly account: string;
   readonly config_path: string;
-  app_token!: string;
-  phone!: string;
-  province_code!: string;
-  city_code!: string;
-  carrier_operator!: string;
-  app_version_code!: string;
-  activity_id!: string;
-  channel_id!: string;
-  serverchan_sendkey!: string;
-  bark_url!: string;
-  session_template!: Record<string, any>;
-  coc3_ticket!: string;
-  coc3_channel!: string;
-  coc3_wtac!: string;
-  fee_session_cookie!: string;
-  fee_prov_code!: string;
-  jwt!: string;
-  network_policy!: string;
-  quanx_notify!: boolean;
-  entry_url!: string;
-  raw_config!: Record<string, any>;
+  app_token: string;
+  readonly phone: string;
+  readonly province_code: string;
+  readonly city_code: string;
+  readonly carrier_operator: string;
+  readonly app_version_code: string;
+  readonly activity_id: string;
+  readonly channel_id: string;
+  readonly serverchan_sendkey: string;
+  readonly bark_url: string;
+  readonly session_template: Record<string, unknown>;
+  readonly coc3_ticket: string;
+  readonly coc3_channel: string;
+  readonly coc3_wtac: string;
+  readonly fee_session_cookie: string;
+  readonly fee_prov_code: string;
+  readonly jwt: string;
+  readonly network_policy: string;
+  readonly quanx_notify: boolean;
+  readonly entry_url: string;
+  readonly raw_config: Readonly<AccountConfig>;
 
-  constructor(
-    raw: AccountConfig,
-    options: { account?: string; configPath?: string; env?: EnvMap; entryUrl?: string } = {},
-  ) {
-    const env = options.env || {};
-    const pick = (envName: string, key: keyof AccountConfig, fallback: any): any => {
-      const envValue = env[envName];
-      if (envValue !== undefined) return envValue;
-      const rawValue = raw[key];
-      return rawValue !== undefined && rawValue !== null ? rawValue : fallback;
-    };
-
-    this.raw_config = { ...raw };
-    for (const key of Object.keys(raw)) this[key] = raw[key];
-    this.account = options.account || String(raw.account || '') || 'default';
-    this.config_path = options.configPath || String(raw.config_path || '');
-    this.app_token = String(pick('CMCC_APP_TOKEN', 'app_token', ''));
-    this.phone = String(pick('CMCC_PHONE', 'phone', ''));
-    this.province_code = String(pick('CMCC_PROVINCE_CODE', 'province_code', DEFAULTS.province_code));
-    this.city_code = String(pick('CMCC_CITY_CODE', 'city_code', DEFAULTS.city_code));
-    this.carrier_operator = String(pick('', 'carrier_operator', DEFAULTS.carrier_operator));
-    this.app_version_code = String(pick('', 'app_version_code', DEFAULTS.app_version_code));
-    this.activity_id = String(pick('CMCC_ACTIVITY_ID', 'activity_id', DEFAULTS.activity_id));
-    this.channel_id = String(pick('CMCC_CHANNEL_ID', 'channel_id', DEFAULTS.channel_id));
-    this.serverchan_sendkey = String(
-      pick('CMCC_SERVERCHAN_SENDKEY', 'serverchan_sendkey', ''),
-    );
-    this.bark_url = String(pick('CMCC_BARK_URL', 'bark_url', ''));
-    this.coc3_ticket = String(
-      env.CMCC_COC3_TICKET || raw.coc3_ticket || '',
-    );
-    this.coc3_channel = String(
-      env.CMCC_COC3_CHANNEL || raw.coc3_channel || DEFAULTS.coc3_channel,
-    );
-    this.coc3_wtac = String(raw.coc3_wtac || DEFAULTS.coc3_wtac);
-    this.fee_session_cookie = String(
-      raw.fee_session_cookie || env.CMCC_FEE_SESSION || '',
-    );
-    this.fee_prov_code = String(
-      env.CMCC_FEE_PROV || raw.fee_prov_code || this.province_code || DEFAULTS.fee_prov_code,
-    );
-    this.jwt = String(raw.jwt || '');
-    this.network_policy = String(
-      env.CMCC_NETWORK_POLICY || raw.network_policy || '',
-    );
+  constructor(raw: AccountConfig, options: ConfigOptions = {}) {
+    const env = options.env ?? {};
+    this.raw_config = raw instanceof CheckinConfig ? raw.raw_config : { ...raw };
+    this.account = accountName(options.account || raw.account);
+    this.config_path = options.configPath ?? raw.config_path ?? '';
+    this.app_token = env.CMCC_APP_TOKEN ?? raw.app_token ?? '';
+    this.phone = (env.CMCC_PHONE ?? raw.phone ?? '').trim();
+    this.province_code = env.CMCC_PROVINCE_CODE ?? raw.province_code ?? DEFAULTS.province_code;
+    this.city_code = env.CMCC_CITY_CODE ?? raw.city_code ?? DEFAULTS.city_code;
+    this.carrier_operator = raw.carrier_operator ?? DEFAULTS.carrier_operator;
+    this.app_version_code = raw.app_version_code ?? DEFAULTS.app_version_code;
+    this.activity_id = env.CMCC_ACTIVITY_ID ?? raw.activity_id ?? DEFAULTS.activity_id;
+    this.channel_id = env.CMCC_CHANNEL_ID ?? raw.channel_id ?? DEFAULTS.channel_id;
+    this.serverchan_sendkey = env.CMCC_SERVERCHAN_SENDKEY ?? raw.serverchan_sendkey ?? '';
+    this.bark_url = env.CMCC_BARK_URL ?? raw.bark_url ?? '';
+    this.coc3_ticket = env.CMCC_COC3_TICKET || raw.coc3_ticket || '';
+    this.coc3_channel = env.CMCC_COC3_CHANNEL || raw.coc3_channel || DEFAULTS.coc3_channel;
+    this.coc3_wtac = raw.coc3_wtac || DEFAULTS.coc3_wtac;
+    this.fee_session_cookie = raw.fee_session_cookie || env.CMCC_FEE_SESSION || '';
+    this.fee_prov_code = env.CMCC_FEE_PROV || raw.fee_prov_code || this.province_code || DEFAULTS.fee_prov_code;
+    this.jwt = raw.jwt || '';
+    this.network_policy = env.CMCC_NETWORK_POLICY || raw.network_policy || '';
     this.quanx_notify = raw.quanx_notify === true;
     this.entry_url = options.entryUrl || '';
-
-    let template: Record<string, any> = {};
-    if (raw.session_template && typeof raw.session_template === 'object' && !Array.isArray(raw.session_template)) {
-      template = raw.session_template;
-    }
-    const envTemplate = env.CMCC_SESSION_TEMPLATE;
-    if (envTemplate) {
-      try {
-        const parsed = JSON.parse(envTemplate);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) template = parsed;
-      } catch {
-        // Invalid environment templates are ignored, matching the reference implementation.
-      }
-    }
-    this.session_template = template;
+    this.session_template = readTemplate(raw, env);
   }
 
   get act_url(): string {
-    if (this.entry_url) return this.entry_url;
-    return `https://wx.10086.cn/qwhdhub/qwhdmark/${this.activity_id}?channelId=${this.channel_id}`;
+    return this.entry_url || `https://wx.10086.cn/qwhdhub/qwhdmark/${this.activity_id}?channelId=${this.channel_id}`;
   }
 
   validate(): string | null {
-    if (!this.app_token) return '缺少 app_token';
-    if (!/^1\d{10}$/.test(this.phone)) return '缺少合法手机号';
+    if (!this.app_token.trim()) return '缺少 app_token';
+    if (!isPhone(this.phone)) return '缺少合法手机号';
     return null;
   }
 
   tail(): string {
-    const digits = this.phone.replace(/\D/g, '');
-    return digits.slice(-4) || '0000';
+    return this.phone.slice(-4) || '0000';
   }
 
   withActUrl(entryUrl: string): CheckinConfig {
-    return new CheckinConfig(this, {
-      account: this.account,
-      configPath: this.config_path,
-      env: {},
-      entryUrl,
-    });
+    return new CheckinConfig(this, { entryUrl });
   }
 }
 
-export function accountName(value: unknown): string {
-  const account = String(value || '').trim();
-  if (!account) return 'default';
-  if (!/^[A-Za-z0-9._-]{1,64}$/.test(account)) {
-    throw new UsageError('账号标识仅允许字母、数字、点、下划线和连字符，最长 64 个字符');
-  }
-  return account;
-}
-
-export function accountFromConfig(raw: AccountConfig, requested?: unknown): string {
-  if (requested !== undefined && requested !== null && String(requested).trim() !== '') {
-    return accountName(requested);
-  }
-  if (raw.account) return accountName(raw.account);
-  const phone = String(raw.phone || '').replace(/\D/g, '');
-  if (phone.length >= 4) return `phone-${phone.slice(-4)}`;
-  return 'default';
-}
-
-const SECRET_FIELDS = new Set([
-  'app_token',
-  'coc3_ticket',
-  'fee_session_cookie',
-  'jwt',
-  'session_template',
-  'serverchan_sendkey',
-  'bark_url',
-  'backend_token',
-]);
-
-export function maskSecret(value: unknown): string {
+function maskSecret(value: unknown): string {
   if (!value) return '';
-  if (typeof value === 'object') {
-    return `[已配置 ${Object.keys(value as object).length} 个字段]`;
+  if (isRecord(value)) {
+    const count = Object.keys(value).length;
+    return count ? `[已配置 ${count} 个字段]` : '';
   }
   const text = String(value);
-  if (!text) return '';
-  if (text.length <= 8) return '********';
-  return `${text.slice(0, 3)}…${text.slice(-3)}（${text.length} 字符）`;
+  return text.length <= 8 ? '********' : `${text.slice(0, 3)}…${text.slice(-3)}（${text.length} 字符）`;
 }
 
-export function redactConfig(raw: AccountConfig): Record<string, any> {
-  const output: Record<string, any> = {};
-  for (const key of Object.keys(raw)) {
+export function redactConfig(raw: AccountConfig) {
+  const output: Record<string, string | boolean> = {};
+  for (const key of CONFIG_FIELDS) {
     const value = raw[key];
+    if (value === undefined) continue;
     if (SECRET_FIELDS.has(key)) {
       const masked = maskSecret(value);
       if (masked) output[`${key}_masked`] = masked;
-      output[`${key}_configured`] = Boolean(value);
-    } else {
+      output[`${key}_configured`] = Boolean(masked);
+    } else if (key === 'phone' && typeof value === 'string') {
+      output.phone = value && `*******${value.slice(-4)}`;
+    } else if (typeof value === 'string' || typeof value === 'boolean') {
       output[key] = value;
     }
   }
   return output;
+}
+
+function mergeAccount(account: string, existing: AccountConfig | undefined, update: AccountConfig): AccountConfig {
+  if (existing?.phone && update.phone !== undefined && existing.phone !== update.phone) {
+    throw new AppError('账号已绑定其他手机号，请使用不同账号名', 'ACCOUNT_CONFLICT', 409);
+  }
+  return parseAccountConfig({ ...existing, ...update, account });
 }
 
 export class ConfigRepository {
@@ -195,61 +199,51 @@ export class ConfigRepository {
   constructor(private readonly store: PersistentStore) {}
 
   save(accountInput: unknown, raw: AccountConfig): string {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new UsageError('config 必须是 JSON 对象');
-    }
     const account = accountName(accountInput);
-    const existing = this.read(account) || {};
-    const merged = { ...existing, ...raw, account };
-    this.store.set(`config:${account}`, JSON.stringify(merged));
+    const merged = mergeAccount(account, this.read(account), parseAccountConfig(raw));
     const index = this.list();
-    if (!index.includes(account)) index.push(account);
-    this.store.set(this.indexKey, JSON.stringify(index));
+    this.store.set(`config:${account}`, JSON.stringify(merged));
+    if (!index.includes(account)) this.store.set(this.indexKey, JSON.stringify([...index, account]));
     if (!this.active()) this.store.set(this.activeKey, account);
     return account;
   }
 
   read(account: string): AccountConfig | undefined {
-    const text = this.store.get(`config:${account}`);
+    const text = this.store.get(`config:${accountName(account)}`);
     if (!text) return undefined;
     try {
-      return JSON.parse(text) as AccountConfig;
+      return parseAccountConfig(JSON.parse(text));
     } catch {
-      return undefined;
+      throw new AppError('保存的账号配置损坏，已停止使用', 'INVALID_SAVED_CONFIG');
     }
   }
 
-  get(accountInput?: unknown): { account: string; raw: AccountConfig } {
-    const requested = accountInput ? accountName(accountInput) : this.active() || 'default';
-    const raw = this.read(requested);
-    if (!raw) throw new UsageError(`未找到账号 ${requested}，请先 POST /config`);
-    return { account: requested, raw };
+  get(accountInput?: unknown): SavedAccount {
+    const account = accountInput ? accountName(accountInput) : this.active() || 'default';
+    const raw = this.read(account);
+    if (!raw) throw new UsageError(`未找到账号 ${account}，请先 POST /config`);
+    return { account, raw };
   }
 
-  resolve(input: { account?: unknown; config?: AccountConfig }): {
-    account: string;
-    raw: AccountConfig;
-  } {
-    if (input.config !== undefined) {
-      if (!input.config || typeof input.config !== 'object' || Array.isArray(input.config)) {
-        throw new UsageError('config 必须是 JSON 对象');
-      }
-      const account = accountFromConfig(input.config, input.account);
-      const stored = this.read(account);
-      return { account, raw: { ...(stored || {}), ...input.config, account } };
-    }
-    return this.get(input.account);
+  resolve(input: { account?: unknown; config?: unknown }): SavedAccount {
+    if (input.config === undefined) return this.get(input.account);
+    const inline = parseAccountConfig(input.config);
+    const account = accountFromConfig(inline, input.account);
+    return { account, raw: mergeAccount(account, this.read(account), inline) };
   }
 
   list(): string[] {
     const text = this.store.get(this.indexKey);
     if (!text) return [];
     try {
-      const parsed = JSON.parse(text);
-      return Array.isArray(parsed) ? parsed.map(String) : [];
+      const parsed: unknown = JSON.parse(text);
+      if (Array.isArray(parsed) && parsed.every((name) => typeof name === 'string' && name)) {
+        return Array.from(new Set(parsed.map(accountName)));
+      }
     } catch {
-      return [];
+      // Do not silently overwrite a corrupt index with a partial one.
     }
+    throw new AppError('账号列表损坏，已停止更新', 'INVALID_ACCOUNT_INDEX');
   }
 
   active(): string {
@@ -265,9 +259,9 @@ export class ConfigRepository {
 
   delete(accountInput: unknown): boolean {
     const account = accountName(accountInput);
-    const existed = Boolean(this.read(account));
-    this.store.remove(`config:${account}`);
+    const existed = this.store.get(`config:${account}`) !== undefined;
     const index = this.list().filter((item) => item !== account);
+    if (existed) this.store.remove(`config:${account}`);
     this.store.set(this.indexKey, JSON.stringify(index));
     if (this.active() === account) {
       if (index[0]) this.store.set(this.activeKey, index[0]);
@@ -281,12 +275,7 @@ export function runtimeConfig(
   _runtime: Runtime,
   account: string,
   raw: AccountConfig,
-  options: { env?: EnvMap; configPath?: string; entryUrl?: string } = {},
+  options: Omit<ConfigOptions, 'account'> = {},
 ): CheckinConfig {
-  return new CheckinConfig(raw, {
-    account,
-    configPath: options.configPath || raw.config_path || '',
-    env: options.env || {},
-    entryUrl: options.entryUrl || '',
-  });
+  return new CheckinConfig(raw, { ...options, account });
 }

@@ -29,6 +29,7 @@ export interface PersistentStore {
   get(key: string): string | undefined;
   set(key: string, value: string): void;
   remove(key: string): void;
+  withLock?<T>(key: string, operation: () => T): T;
 }
 
 export interface RuntimeEnvironment {
@@ -59,13 +60,7 @@ export interface LogEntry {
   message: string;
 }
 
-export interface StoredResponse<T = any> {
-  statusCode: number;
-  headers: HeadersMap;
-  body: T;
-}
-
-export interface TaskResult<T = any> {
+export interface TaskResult<T = unknown> {
   ok: boolean;
   rc: number;
   task: string;
@@ -75,6 +70,7 @@ export interface TaskResult<T = any> {
   data?: T;
   logs?: LogEntry[];
   durationMs: number;
+  duration_ms: number;
 }
 
 export interface OperationResult<T = any> {
@@ -84,7 +80,9 @@ export interface OperationResult<T = any> {
   data?: T;
 }
 
-export interface AccountConfig extends JsonObject {
+export interface AccountConfig {
+  account?: string;
+  config_path?: string;
   app_token?: string;
   phone?: string;
   province_code?: string;

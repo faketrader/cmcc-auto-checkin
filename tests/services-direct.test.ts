@@ -60,7 +60,7 @@ test('seed service refreshes token, signs, reports tasks and claims credits', as
       growthCalls++;
       return response(200, {
         resultCode: 0,
-        data: { growthValue: growthCalls <= 2 ? 100 : 110 },
+        data: { growthValue: growthCalls === 1 ? 100 : 110 },
       });
     }
     if (url.pathname.endsWith('/getTaskSignInfo')) {
@@ -125,7 +125,8 @@ test('seed service refreshes token, signs, reports tasks and claims credits', as
   });
   const result = await new SeedService(ctx).run(cfg);
   assert.equal(result.rc, 0);
-  assert.equal(growthCalls, 3);
+  assert.equal(growthCalls, 2);
+  assert.equal(result.data?.task_done, 1);
   assert.match(result.summary, /签到成功：10阳光值/);
   assert.match(result.summary, /浏览活动 已上报/);
   assert.match(result.summary, /订购会员（需真实办理\/订购，跳过）/);

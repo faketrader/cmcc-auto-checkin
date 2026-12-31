@@ -285,7 +285,6 @@ async function runSession(
   const result = await ctx.session.refresh(profile, {
     timeout: flagNumber(args, 'timeout', 25),
     force: hasFlag(args, 'force'),
-    configPath,
   });
   if (result.ok) {
     if (configPath && result.cookie) {

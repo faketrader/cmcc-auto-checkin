@@ -1,4 +1,5 @@
-import { errorMessage } from './errors';
+import { version } from '../../package.json';
+import { errorMessage, safeMessage } from './errors';
 import type { LogEntry, Runtime } from './types';
 import { formatCnTime } from './time';
 
@@ -44,7 +45,7 @@ export class Logger {
       time: formatCnTime(this.runtime.now(), true),
       level,
       logger: this.name,
-      message: String(message),
+      message: safeMessage(String(message)),
     };
     this.entries.push(entry);
     if (this.entries.length > this.maxEntries) this.entries.shift();
@@ -53,5 +54,5 @@ export class Logger {
 }
 
 export function getRuntimeVersion(): string {
-  return typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.20261231.2';
+  return typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : version;
 }

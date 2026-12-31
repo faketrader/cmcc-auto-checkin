@@ -476,8 +476,9 @@ export class FlowService {
         };
       }
     }
+    this.ctx.store.bindPhone(phone);
     const state = this.ctx.store.flowState(tail);
-    const blocked = this.ctx.session.riskBlockedUntil(tail);
+    const blocked = this.ctx.session.riskBlockedUntil(phone);
     if (blocked > now) {
       const message = `风控静默中，跳过（至 ${formatCnDateTime(blocked).slice(5, 16)}）`;
       log.info(message);

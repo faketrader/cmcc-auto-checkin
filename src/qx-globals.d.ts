@@ -44,5 +44,5 @@ declare const $request: QxRequest;
 declare const $task: { fetch(request: QxTaskRequest): Promise<QxResponse> };
 declare const $prefs: QxPrefs;
 declare const $notify: (title: string, subtitle: string, message: string) => void;
-declare const $done: (response: Record<string, any>) => void;
+declare const $done: (response: { status: string; headers: Record<string, string>; body: string }) => void;
 declare const $environment: QxEnvironment | undefined;
