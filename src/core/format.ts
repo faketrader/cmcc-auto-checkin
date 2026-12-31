@@ -1,7 +1,3 @@
-export function asString(value: unknown): string {
-  return value === undefined || value === null ? '' : String(value);
-}
-
 export function asNumber(value: unknown, fallback = 0): number {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
   if (typeof value === 'string' && value.trim() !== '') {
@@ -42,20 +38,4 @@ export function formatGeneral(value: number, precision = 6): string {
 export function truncateCodePoints(text: string, maxLength: number): string {
   const chars = Array.from(text);
   return chars.length <= maxLength ? text : chars.slice(0, maxLength).join('');
-}
-
-export function quoteForLog(value: unknown): string {
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
-  }
-}
-
-export function compactJson(value: unknown): string {
-  return JSON.stringify(value);
-}
-
-export function sleepSeconds(seconds: number): number {
-  return Math.max(0, Math.round(seconds * 1000));
 }

@@ -343,7 +343,8 @@ test('extra games dry-run covers all three activity definitions', async () => {
     phone: '15100000000',
     app_token: 'app-token',
   });
-  const lines = await new ExtraService(ctx).runGames(cfg, true);
+  const { rc, lines } = await new ExtraService(ctx).runGames(cfg, true);
+  assert.equal(rc, 0, lines.join('\n'));
   assert.equal(cloud.exchanges.length, 3);
   assert.equal(
     lines.some((line) => line.includes('周六游戏中心: [dry-run] 今日未打卡')),

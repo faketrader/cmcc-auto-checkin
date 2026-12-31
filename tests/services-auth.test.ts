@@ -94,8 +94,8 @@ test('sign service performs domark, parses prize and claims available awards', a
   const { ctx } = createTestContext(runtime);
   const result = await new SignService(ctx).run(config(), { claim: true });
   assert.equal(result.rc, 0);
-  assert.equal(result.data.signed_today, false);
-  assert.equal(result.data.accumulate_times, 11);
+  assert.equal(result.data?.signed_today, true);
+  assert.equal(result.data?.accumulate_times, 11);
   assert.match(result.summary, /签到成功！累计 11 天/);
   assert.match(result.summary, /获得奖品: 100MB流量 100MB/);
   assert.match(result.summary, /任务7（累计10签·连签10天流量） 领到: 100MB流量（100MB）/);
@@ -130,8 +130,10 @@ test('sign service dry-run skips domark and reports claim candidates', async () 
   });
   const runtime = createCloudRuntime(cloud, { now: NOW });
   const { ctx } = createTestContext(runtime);
-  const result = await new SignService(ctx).run(config(), { dryRun: true });
+  const result = await new SignService(ctx).run(config({ quanx_notify: true }), { dryRun: true });
   assert.equal(result.rc, 0);
+  assert.equal(result.data?.signed_today, false);
+  assert.equal(runtime.notifications.length, 0);
   assert.equal(writes, 0);
   assert.match(result.summary, /发现可领未领奖励: 任务3/);
 });
@@ -488,7 +490,7 @@ test('gold service exchanges top available coupon once and covers empty conclusi
   const result = await new GoldService(ctx).run(config(), {});
   assert.equal(result.rc, 0);
   assert.equal(exchanges, 1);
-  assert.deepEqual(result.data.exchanged, ['5元话费券']);
+  assert.deepEqual(result.data?.exchanged, ['5元话费券']);
   assert.match(result.summary, /5元话费券 成功/);
 });
 

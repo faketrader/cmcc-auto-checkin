@@ -16,6 +16,10 @@ export class MemoryStore implements PersistentStore {
   }
 }
 
+export function isPhone(value: unknown): value is string {
+  return typeof value === 'string' && /^1\d{10}$/.test(value);
+}
+
 export class StateRepository {
   constructor(readonly store: PersistentStore) {}
 

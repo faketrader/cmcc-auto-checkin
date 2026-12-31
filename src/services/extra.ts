@@ -1,10 +1,19 @@
-import { CheckinConfig } from '../core/config';
+import type { CheckinConfig } from '../core/config';
 import { errorMessage } from '../core/errors';
 import { asInt, asNumber } from '../core/format';
 import { HttpClient } from '../core/http';
 import { cnDateParts } from '../core/time';
-import type { JsonObject } from '../core/types';
+import { isRecord, type JsonObject, type OperationResult } from '../core/types';
 import { appendQuery } from '../core/url';
+import {
+  activityData,
+  activityFlag,
+  activityId,
+  activityList,
+  activityResponse,
+  ensureActivitySuccess,
+  isActivityRejection,
+} from './activity-response';
 import type { ServiceContext } from './context';
 import {
   BASE,
@@ -31,7 +40,7 @@ export interface ActDefinition {
     queryMethod: 'GET' | 'POST';
     queryPath: string;
   };
-  signed?: (data: JsonObject) => boolean;
+  signed?: (data: JsonObject) => boolean | undefined;
   taskComponent?: string;
   video_day?: boolean;
   lottery?: {
@@ -57,7 +66,7 @@ export const ACTS: Record<string, ActDefinition> = {
       queryMethod: 'POST',
       queryPath: '/qwhdhub/api/diySaturdayGame/getClockInStatus',
     },
-    signed: (data) => Boolean(data.signed) || String(data.message || '').includes('已签到'),
+    signed: (data) => String(data.message || '').includes('已签到') || activityFlag(data.signed),
     taskComponent: '50HQAg0-9YaSW4St7MDT',
     lottery: {
       component: '50HQAg0-9YaSW4St7MDT',
@@ -79,7 +88,7 @@ export const ACTS: Record<string, ActDefinition> = {
       queryMethod: 'GET',
       queryPath: '/qwhdhub/api/diyVideoDayRedesign/sign/querySignStatus',
     },
-    signed: (data) => data.todaySignFlag === '1',
+    signed: (data) => activityFlag(data.todaySignFlag),
     taskComponent: '4EC96l0-9btuobajC9Yu',
     video_day: true,
     lottery: {
@@ -108,37 +117,18 @@ interface OpenSessionCache {
   ref?: string;
 }
 
-function isNonEmptyObject(value: unknown): value is JsonObject {
-  return Boolean(value) && typeof value === 'object' && Object.keys(value as object).length > 0;
-}
-
 export async function apiCall(
   client: HttpClient,
   referer: string,
-  method: string,
+  method: 'GET' | 'POST',
   path: string,
   body?: JsonObject,
 ): Promise<JsonObject> {
-  try {
-    const response =
-      method === 'GET'
-        ? await client.get(`${BASE}${path}`, {
-            headers: apiHeaders(referer),
-            timeoutMs: 30000,
-          })
-        : await client.post(`${BASE}${path}`, {
-            json: body || {},
-            headers: apiHeaders(referer),
-            timeoutMs: 30000,
-          });
-    try {
-      return response.json<JsonObject>();
-    } catch {
-      return { code: `HTTP_${response.statusCode}`, msg: '响应非 JSON' };
-    }
-  } catch (error) {
-    return { code: 'NETWORK_ERROR', msg: errorMessage(error) };
-  }
+  const options = { headers: apiHeaders(referer), timeoutMs: 30000 };
+  const response = method === 'GET'
+    ? await client.get(`${BASE}${path}`, options)
+    : await client.post(`${BASE}${path}`, { ...options, json: body ?? {} });
+  return activityResponse(response, '拓展活动请求');
 }
 
 export async function runDiyTasks(
@@ -148,33 +138,34 @@ export async function runDiyTasks(
   component: string,
   dryRun: boolean,
 ): Promise<string> {
-  const response = await apiCall(client, referer, 'GET', `/qwhdhub/diyTask/list/${component}`);
-  const tasks = Array.isArray(response.data) ? (response.data as JsonObject[]) : [];
-  if (!tasks.length && response.code !== 'SUCCESS') {
-    return `任务清单获取失败: ${response.code} ${response.msg || ''}`;
-  }
-  const todo = tasks.filter((task) => task.taskStage === 'UNDO');
-  if (dryRun || !todo.length) return `代币任务 ${tasks.length} 个，待办 ${todo.length} 个`;
+  const fetchTasks = async () => {
+    const response = await apiCall(client, referer, 'GET', `/qwhdhub/diyTask/list/${component}`);
+    ensureActivitySuccess(response, '任务清单获取');
+    return activityList(response.data, '代币任务');
+  };
+  const tasks = await fetchTasks();
+  const todo = new Set(tasks.filter((task) => task.taskStage === 'UNDO')
+    .map((task) => activityId(task.taskId, '代币任务')));
+  if (dryRun || !todo.size) return `代币任务 ${tasks.length} 个，待办 ${todo.size} 个`;
   let done = 0;
-  for (const task of todo) {
-    const tid = task.taskId;
-    if (!tid) continue;
-    await apiCall(client, referer, 'POST', `/qwhdhub/diyTask/finish/${tid}`, {});
-    const check = await apiCall(client, referer, 'GET', `/qwhdhub/diyTask/list/${component}`);
-    const current = (Array.isArray(check.data) ? (check.data as JsonObject[]) : []).find(
-      (item) => item.taskId === tid,
-    );
-    if (!current || current.taskStage === 'DONE') done++;
+  for (const tid of todo) {
+    const result = await apiCall(client, referer, 'POST', `/qwhdhub/diyTask/finish/${encodeURIComponent(tid)}`, {});
+    const current = (await fetchTasks()).find((item) => String(item.taskId) === tid);
+    if (current?.taskStage !== 'DONE') {
+      ensureActivitySuccess(result, '完成代币任务');
+      if (current) throw new Error('代币任务未生效');
+    }
+    done++;
     await ctx.runtime.sleep((1 + Math.random() * 1.5) * 1000);
   }
-  return `代币任务 ${todo.length} 个待办，完成 ${done} 个`;
+  return `代币任务 ${todo.size} 个待办，完成 ${done} 个`;
 }
 
 export async function runLottery(
   ctx: ServiceContext,
   client: HttpClient,
   referer: string,
-  cfg: ActDefinition['lottery'] & {},
+  cfg: NonNullable<ActDefinition['lottery']>,
   dryRun: boolean,
 ): Promise<string> {
   const remain = await apiCall(
@@ -184,14 +175,13 @@ export async function runLottery(
     `/qwhdhub/diyLottery/period/remain/${cfg.component}`,
     {},
   );
-  if (remain.code !== 'SUCCESS') {
-    return `抽奖[${cfg.label}] 余额查询失败: ${remain.code} ${remain.msg || ''}`;
-  }
-  const data = remain.data || {};
-  const wallet = asNumber(data[cfg.wallet_key] || 0);
+  const data = activityData(remain, `抽奖[${cfg.label}] 余额查询`);
+  const wallet = asNumber(data[cfg.wallet_key], Number.NaN);
+  if (!Number.isFinite(wallet) || wallet < 0 || !(cfg.cost > 0)) throw new Error('抽奖余额或单次消耗无效');
   const limit = cfg.count_key ? data[cfg.count_key] : undefined;
   let count = Math.floor(wallet / cfg.cost);
-  if (limit !== undefined && limit !== null) count = Math.min(count, asInt(limit));
+  if (limit !== undefined && limit !== null) count = Math.min(count, asNumber(limit, Number.NaN));
+  if (!Number.isSafeInteger(count) || count < 0) throw new Error('可抽次数无效');
   const head = `抽奖[${cfg.label}] 余额 ${wallet}（${cfg.cost}/次）→ 可抽 ${count} 次`;
   if (dryRun || count <= 0) return head;
 
@@ -215,26 +205,14 @@ export async function runLottery(
       'GET',
       `/qwhdhub/diyLottery/lotterySafely/${cfg.component}`,
     );
-    const candidate =
-      response.code === 'SUCCESS' && Array.isArray(response.data)
-        ? response.data[0]
-        : undefined;
-    // The Python implementation used truthiness here: `{}` and `[]` mean
-    // "no prize", while JavaScript objects/arrays are always truthy. Normalize
-    // those empty containers before deciding whether to stop on a miss.
-    const won =
-      candidate &&
-      (typeof candidate !== 'object' || Object.keys(candidate as object).length > 0)
-        ? candidate
-        : undefined;
-    if (won) {
-      results.push(String(won.prizeName || '?'));
+    const won = Array.isArray(response.data) ? response.data[0] : undefined;
+    if (response.code === 'SUCCESS' && isRecord(won) && typeof won.prizeName === 'string' && won.prizeName.trim()) {
+      results.push(won.prizeName);
     } else if (response.code === 'SUCCESS' || response.code === 'NOT_WON') {
       results.push(`未中奖${cfg.stop_on_miss ? '(即停)' : ''}`);
       if (cfg.stop_on_miss) break;
     } else {
-      results.push(`失败(${response.code} ${response.msg || ''})`);
-      break;
+      throw new Error(`${head}，已抽 ${results.length} 次，抽奖失败: ${response.code} ${response.msg ?? ''}`);
     }
     await ctx.runtime.sleep((1.2 + Math.random() * 1.6) * 1000);
   }
@@ -256,6 +234,7 @@ export async function openTaskSession(
       cache.ref = exchanged.referer;
       return { client: exchanged.client, ref: exchanged.referer };
     } catch (error) {
+      if (ctx.loginDead.message || isActivityRejection(error)) throw error;
       lastError = error;
     }
   }
@@ -269,44 +248,34 @@ export async function openHandshake(
   jtToken: string,
   scan = 0,
 ): Promise<boolean> {
-  try {
-    const { client, ref } = await openTaskSession(ctx, cfg, cache);
-    const getToken = async (): Promise<{ token: string; data: JsonObject }> => {
-      const info = await apiCall(
-        client,
-        ref,
-        'POST',
-        '/hlwyxhdhub/api/open/_pub/task/getOneTaskInfo',
-        { jtToken },
-      );
-      const data = info.data || {};
-      return { token: String(data.cToken || ''), data };
-    };
-    let current = await getToken();
-    if (!current.token) return false;
-    let finish = await apiCall(
+  const { client, ref } = await openTaskSession(ctx, cfg, cache);
+  const getToken = async (): Promise<{ token: string; data: JsonObject }> => {
+    const info = await apiCall(
       client,
       ref,
       'POST',
-      '/hlwyxhdhub/api/open/_pub/task/openFinish',
-      { cToken: current.token },
+      '/hlwyxhdhub/api/open/_pub/task/getOneTaskInfo',
+      { jtToken },
     );
-    if (finish.code === 'SUCCESS') return true;
-    current = await getToken();
-    if (!current.token) return false;
-    await ctx.runtime.sleep((asInt(current.data.scanTime || scan) + 1) * 1000);
-    finish = await apiCall(
-      client,
-      ref,
-      'POST',
-      '/hlwyxhdhub/api/open/_pub/task/openFinish',
-      { cToken: current.token },
-    );
-    return finish.code === 'SUCCESS';
-  } catch (error) {
-    ctx.logger.child('cmcc_sign').debug(`开放平台握手失败: ${errorMessage(error)}`);
-    return false;
+    const data = activityData(info, '开放平台任务查询');
+    return { token: typeof data.cToken === 'string' ? data.cToken : '', data };
+  };
+  for (const delayed of [false, true]) {
+    const { token, data } = await getToken();
+    if (!token) return false;
+    if (delayed) {
+      const seconds = asNumber(data.scanTime ?? scan, Number.NaN);
+      if (!Number.isSafeInteger(seconds) || seconds < 0 || (seconds + 1) * 1000 > 0x7fffffff) {
+        throw new Error('任务停留时长无效');
+      }
+      await ctx.runtime.sleep((seconds + 1) * 1000);
+    }
+    const result = await apiCall(client, ref, 'POST', '/hlwyxhdhub/api/open/_pub/task/openFinish',
+      { cToken: token });
+    if (result.code === 'SUCCESS') return true;
+    if (typeof result.code !== 'string' || !result.code) throw new Error('任务上报结果不明，停止重试');
   }
+  return false;
 }
 
 export async function openFinishTask(
@@ -317,8 +286,8 @@ export async function openFinishTask(
 ): Promise<boolean> {
   const jumpUrl = String(task.jumpUrl || '');
   const match = /taskToken=([^&]+)/.exec(jumpUrl);
-  if (!match) return false;
-  return openHandshake(ctx, cfg, cache, match[1] as string);
+  if (!match?.[1]) return false;
+  return openHandshake(ctx, cfg, cache, match[1]);
 }
 
 export async function runMarkTasks(
@@ -331,30 +300,46 @@ export async function runMarkTasks(
   const log = ctx.logger.child('cmcc_sign');
   const begun = ctx.runtime.now();
   const taskList = await apiCall(client, referer, 'POST', '/qwhdhub/api/mark/task/taskList', {});
-  const tasks = Array.isArray(taskList.data?.tasks) ? (taskList.data.tasks as JsonObject[]) : [];
-  const external = tasks.filter(
-    (task) => task.status === 0 && task.taskClasifiName === '外部合作区',
-  );
-  const todo = tasks.filter(
-    (task) => task.status === 0 && task.taskClasifiName !== '外部合作区',
-  );
-  if (dryRun || !todo.length) {
-    return `AI豆任务 ${tasks.length} 个，待办 ${todo.length} 个（另有外部合作区 ${external.length} 个不做）`;
+  const tasks = activityList(activityData(taskList, 'AI豆任务查询').tasks, 'AI豆任务');
+  const pending = new Map<string, JsonObject>();
+  const todo = new Map<string, JsonObject>();
+  let external = 0;
+  for (const task of tasks) {
+    const status = String(task.status);
+    if (status !== '0' && status !== '1') continue;
+    if (task.taskClasifiName === '外部合作区') {
+      external++;
+      continue;
+    }
+    const tid = activityId(task.taskId, 'AI豆任务');
+    if (status === '1') {
+      pending.set(tid, task);
+      todo.delete(tid);
+    } else if (!pending.has(tid)) {
+      todo.set(tid, task);
+    }
+  }
+  if (dryRun || (!todo.size && !pending.size)) {
+    return `AI豆任务 ${tasks.length} 个，待办 ${todo.size} 个，待领奖 ${pending.size} 个（另有外部合作区 ${external} 个不做）`;
   }
 
   const openCache: OpenSessionCache = {};
-  let got = 0;
-  let skipped = 0;
-
-  for (const task of tasks.filter((item) => item.status === 1)) {
-    const tid = String(task.taskId || '');
+  const failures: string[] = [];
+  const claim = async (tid: string, name: string, retry: boolean): Promise<boolean> => {
     const award = await apiCall(client, referer, 'POST', '/qwhdhub/api/mark/task/getTaskAward', {
       taskId: tid,
     });
-    if (award.code === 'SUCCESS') {
-      log.info(`[AI豆] 补领 ${task.taskName || tid} +${award.data?.awardNum ?? ''}`);
-      got++;
+    if (award.code !== 'SUCCESS') {
+      failures.push(`${name} 领取失败: ${award.code} ${award.msg || ''}`);
+      return false;
     }
+    const amount = isRecord(award.data) ? award.data.awardNum : undefined;
+    log.info(`[AI豆] ${retry ? '补领 ' : ''}${name} ${amount == null ? '领取成功' : '+' + amount}`);
+    return true;
+  };
+  let recovered = 0;
+  for (const [tid, task] of pending) {
+    if (await claim(tid, String(task.taskName || tid), true)) recovered++;
     await ctx.runtime.sleep((0.2 + Math.random() * 0.3) * 1000);
   }
 
@@ -368,20 +353,21 @@ export async function runMarkTasks(
       headers: apiHeaders(headerReferer || referer),
       timeoutMs: 30000,
     });
-    return response.json<JsonObject>();
+    return activityResponse(response, 'AI豆任务上报');
   };
 
-  for (const task of todo) {
-    const tid = String(task.taskId || '');
-    if (!tid) continue;
+  let got = 0;
+  let skipped = 0;
+  for (const [tid, task] of todo) {
     const jumpUrl = String(task.jumpUrl || '');
     const info = await apiCall(client, referer, 'POST', '/qwhdhub/api/mark/task/taskInfo', {
       taskId: tid,
     });
-    const detail = info.data || {};
-    const taskType = String(detail.taskType || '');
+    const detail = activityData(info, 'AI豆任务详情查询');
+    const taskType = String(detail.taskType ?? '');
     const scan = asInt(detail.scanTime || 0);
     const taskToken = String(detail.taskToken || '');
+    if (!taskType && !taskToken) throw new Error('AI豆任务详情缺少类型和凭证');
     let done = false;
     if (taskToken) done = await openHandshake(ctx, cfg, openCache, taskToken, scan);
     let response: JsonObject | undefined;
@@ -402,8 +388,8 @@ export async function runMarkTasks(
             await ctx.runtime.sleep((Math.min(scan, 15) + 1) * 1000);
             response = await finish(tid, taskType, jumpUrl);
           }
-        } catch {
-          // Dynamic jump pages are best-effort and may reject non-whitelisted hosts.
+        } catch (error) {
+          log.warn(`[AI豆] 任务跳转失败: ${errorMessage(error)}`);
         }
         msg = String(response.msg || '');
       }
@@ -416,22 +402,17 @@ export async function runMarkTasks(
       }
     }
     if (done || response?.code === 'SUCCESS') {
-      const award = await apiCall(client, referer, 'POST', '/qwhdhub/api/mark/task/getTaskAward', {
-        taskId: tid,
-      });
-      const amount = award.code === 'SUCCESS' ? award.data?.awardNum : '?';
-      log.info(`[AI豆] ${task.taskName || tid} +${amount}`);
-      got++;
+      if (await claim(tid, String(task.taskName || tid), false)) got++;
     } else {
-      skipped++;
+      failures.push(`${task.taskName || tid} 上报失败: ${response?.code ?? '缺少状态码'} ${response?.msg ?? ''}`);
     }
     await ctx.runtime.sleep((0.2 + Math.random() * 0.4) * 1000);
   }
   const cost = ctx.runtime.now() - begun;
-  return (
-    `AI豆任务 ${todo.length} 个待办，完成 ${got} 个，跳过 ${skipped} 个` +
-    `（第三方 App/真实操作类），外部合作区 ${external.length} 个未计入，耗时 ${Math.trunc(cost)}s`
-  );
+  const summary = `AI豆任务 ${todo.size} 个待办，完成 ${got} 个，跳过 ${skipped} 个` +
+    `，补领 ${recovered} 个，外部合作区 ${external} 个未计入，耗时 ${Math.trunc(cost)}s`;
+  if (failures.length) throw new Error([summary, ...failures].join('；'));
+  return summary;
 }
 
 export function cmliveHeaders(referer: string, jwt = ''): Record<string, string> {
@@ -460,7 +441,9 @@ export async function openCmliveSession(
       }),
       { headers: apiHeaders(referer), timeoutMs: 30000 },
     );
-    ydrz = String(response.json<JsonObject>().data || '');
+    const payload = activityResponse(response, '视频站取票');
+    if (payload.code !== undefined) ensureActivitySuccess(payload, '视频站取票');
+    ydrz = typeof payload.data === 'string' ? payload.data : '';
   } catch (error) {
     log.warn(`[视频] YDRZ 取票失败: ${errorMessage(error)}`);
     return undefined;
@@ -482,7 +465,7 @@ export async function openCmliveSession(
       headers: cmliveHeaders(VIDEO_REFERER),
       timeoutMs: 30000,
     });
-    const resp = response.json<JsonObject>();
+    const resp = activityResponse(response, '视频站登录');
     const jwtValue = typeof resp.object === 'string' ? resp.object : '';
     if (resp.rtnCode !== '0' || !jwtValue) {
       log.warn(`[视频] 视频站登录被拒: ${resp.rtnCode} ${resp.rtnMsg || ''}`);
@@ -502,17 +485,13 @@ export async function cmliveGet(
   params: Record<string, unknown>,
   referer: string,
 ): Promise<JsonObject> {
-  let response;
   try {
-    response = await client.get(appendQuery(`${CMLIVE_BASE}${path}`, params), {
+    const response = await client.get(appendQuery(`${CMLIVE_BASE}${path}`, params), {
       headers: cmliveHeaders(referer, jwt),
       timeoutMs: 30000,
     });
-    return response.json<JsonObject>();
+    return activityResponse(response, '视频任务');
   } catch (error) {
-    if (error instanceof Error && error.message.startsWith('响应非 JSON')) {
-      return { rtnCode: `HTTP_${response?.statusCode || 0}`, rtnMsg: '响应非 JSON' };
-    }
     return { rtnCode: 'NETWORK_ERROR', rtnMsg: errorMessage(error) };
   }
 }
@@ -530,12 +509,12 @@ export async function videoRemain(
     {},
   );
   if (response.code !== 'SUCCESS') return undefined;
-  const raw = response.data?.remain;
+  const raw = isRecord(response.data) ? response.data.remain : undefined;
   return raw === undefined || raw === null ? undefined : asNumber(raw);
 }
 
 export function videoTasks(data: JsonObject): JsonObject[] {
-  const todo = (Array.isArray(data.undoTodayTaskList) ? data.undoTodayTaskList : []).filter(
+  const todo = activityList(data.undoTodayTaskList ?? [], '视频任务').filter(
     (task: JsonObject) =>
       task.taskStage === 'UNDO' &&
       asInt(task.todayRemain || 0) > 0 &&
@@ -567,20 +546,12 @@ export async function completeVideoTask(
   if (taskUrl) {
     try {
       const target = taskUrl.startsWith('/') ? `${BASE}${taskUrl}` : taskUrl;
-      if (target.startsWith(BASE)) {
-        await client.get(target, {
-          headers: apiHeaders(referer),
-          timeoutMs: 30000,
-          allowRedirects: false,
-        });
-      } else {
-        assertSafeUrl(target, ['wx.10086.cn']);
-        await client.get(target, {
-          headers: apiHeaders(referer),
-          timeoutMs: 30000,
-          allowRedirects: false,
-        });
-      }
+      assertSafeUrl(target, ['wx.10086.cn']);
+      await client.get(target, {
+        headers: apiHeaders(referer),
+        timeoutMs: 30000,
+        allowRedirects: false,
+      });
     } catch (error) {
       log.debug(`[视频] startBrowse 失败（不阻断）: ${errorMessage(error)}`);
     }
@@ -593,15 +564,15 @@ export async function completeVideoTask(
     { token: jt },
     ref,
   );
-  const obj = info.object || {};
-  const detail = obj.data || {};
-  if (info.rtnCode !== '0' || obj.code !== 'SUCCESS' || !isNonEmptyObject(detail)) {
+  const obj = isRecord(info.object) ? info.object : {};
+  const detail = obj.data;
+  if (info.rtnCode !== '0' || obj.code !== 'SUCCESS' || !isRecord(detail)) {
     return {
       ok: false,
       message: `${name} 领取失败: ${info.rtnCode} ${obj.msg || info.rtnMsg || ''}`,
     };
   }
-  const status = String(detail.status || '');
+  const status = String(detail.status ?? '');
   if (status === '0') {
     return { ok: true, message: `${name} 已完成（${detail.finishDesc || '奖励已发放'}）` };
   }
@@ -617,8 +588,10 @@ export async function completeVideoTask(
     { token: ctoken },
     ref,
   );
-  const fobj = fin.object || {};
-  if (fin.rtnCode !== '0' || !isNonEmptyObject(fobj.data)) {
+  const fobj = isRecord(fin.object) ? fin.object : {};
+  const reported = fobj.data;
+  if (fin.rtnCode !== '0' || (fobj.code !== undefined && fobj.code !== 'SUCCESS') ||
+      !reported || (typeof reported === 'object' && !Object.keys(reported).length)) {
     return {
       ok: false,
       message: `${name} 上报失败: ${fin.rtnCode} ${fobj.msg || fin.rtnMsg || ''}`,
@@ -640,20 +613,18 @@ export async function runVideoDay(
     'GET',
     '/qwhdhub/api/diyVideoDayRedesign/task/queryDiyVideoTask',
   );
-  if (response.code !== 'SUCCESS') {
-    return `视频任务清单获取失败: ${response.code} ${response.msg || ''}`;
-  }
-  let tasks = videoTasks(response.data || {});
+  let tasks = videoTasks(activityData(response, '视频任务清单获取'));
   if (!tasks.length) return '视频任务今日已完成（或已到上限）';
   if (dryRun) {
     const names = tasks.map((task) => task.name || '看精彩视频').join('、');
     return `视频任务待办 ${tasks.length} 个：${names}（正式运行自动完成）`;
   }
   const opened = await openCmliveSession(ctx, client, referer, cfg.network_policy || undefined);
-  if (!opened) return '视频任务失败：视频站登录未成功';
+  if (!opened) throw new Error('视频任务失败：视频站登录未成功');
   const before = await videoRemain(client, referer);
   const results: string[] = [];
-  let okCount = 0;
+  const completed = new Set<string>();
+  const key = (item: JsonObject) => activityId(item.taskId ?? item.param, '视频任务');
   for (let round = 0; round < 5; round++) {
     response = await apiCall(
       client,
@@ -661,31 +632,28 @@ export async function runVideoDay(
       'GET',
       '/qwhdhub/api/diyVideoDayRedesign/task/queryDiyVideoTask',
     );
-    if (response.code !== 'SUCCESS') {
-      results.push(`清单刷新失败: ${response.msg || ''}`);
-      break;
-    }
-    tasks = videoTasks(response.data || {});
-    if (!tasks.length) break;
+    tasks = videoTasks(activityData(response, '视频任务清单刷新'));
+    const task = tasks.find(item => !completed.has(key(item)));
+    if (!task) break;
     const outcome = await completeVideoTask(
       ctx,
       client,
       referer,
-      tasks[0] as JsonObject,
+      task,
       opened.client,
       opened.jwt,
     );
     results.push(`${outcome.ok ? '✓ ' : '✗ '}${outcome.message}`);
-    if (!outcome.ok) break;
-    okCount++;
+    if (!outcome.ok) throw new Error(results.join('；'));
+    completed.add(key(task));
     await ctx.runtime.sleep(1000);
   }
   const after = await videoRemain(client, referer);
   const gain =
     before !== undefined && after !== undefined && after > before ? `（+${after - before} 次）` : '';
   const detail = results.length ? results.join('；') : '今日已完成（或已到上限）';
-  return okCount > 1
-    ? `视频任务完成 ${okCount} 次：${detail}${gain}`
+  return completed.size > 1
+    ? `视频任务完成 ${completed.size} 次：${detail}${gain}`
     : `视频任务 ${detail}${gain}`;
 }
 
@@ -701,56 +669,46 @@ export class ExtraService {
     return runMarkTasks(this.ctx, client, referer, cfg, dryRun);
   }
 
-  async runGames(cfg: CheckinConfig, dryRun: boolean): Promise<string[]> {
+  async runGames(cfg: CheckinConfig, dryRun: boolean): Promise<OperationResult> {
     const log = this.ctx.logger.child('cmcc_sign');
     const lines: string[] = [];
-    for (const key of Object.keys(ACTS)) {
-      const act = ACTS[key] as ActDefinition;
-      const exchanged = await exchangeSession(this.ctx, cfg.withActUrl(act.entry));
-      const client = exchanged.client;
-      const referer = exchanged.referer;
-      log.info(`[${act.name}] 会话建立成功`);
-      if (act.sign && act.signed) {
-        const sign = act.sign;
-        const status = await apiCall(
-          client,
-          referer,
-          sign.queryMethod,
-          sign.queryPath,
-          sign.queryMethod === 'POST' ? {} : undefined,
-        );
-        const data = status.data || {};
-        if (act.signed(data)) {
-          lines.push(`${act.name}: 今日已打卡`);
-        } else if (dryRun) {
-          lines.push(`${act.name}: [dry-run] 今日未打卡`);
-        } else {
-          const result = await apiCall(
-            client,
-            referer,
-            sign.doMethod,
-            sign.doPath,
-            sign.doBody || {},
-          );
-          const ok = result.code === 'SUCCESS' || String(result.msg || '').includes('已签');
-          lines.push(`${act.name}: 打卡${ok ? '成功' : `失败 ${result.msg || ''}`}`);
+    let failed = false;
+    for (const act of Object.values(ACTS)) {
+      try {
+        const { client, referer } = await exchangeSession(this.ctx, cfg.withActUrl(act.entry));
+        log.info(`[${act.name}] 会话建立成功`);
+        if (act.sign && act.signed) {
+          const sign = act.sign;
+          const status = await apiCall(client, referer, sign.queryMethod, sign.queryPath);
+          const signed = act.signed(activityData(status, '打卡状态查询'));
+          if (signed === undefined) throw new Error('打卡状态不明确，已停止该活动');
+          if (signed) {
+            lines.push(`${act.name}: 今日已打卡`);
+          } else if (dryRun) {
+            lines.push(`${act.name}: [dry-run] 今日未打卡`);
+          } else {
+            const result = await apiCall(client, referer, sign.doMethod, sign.doPath, sign.doBody);
+            if (!String(result.msg || '').includes('已签')) ensureActivitySuccess(result, '打卡');
+            lines.push(`${act.name}: 打卡成功`);
+          }
         }
+        if (act.taskComponent) {
+          const tasks = await runDiyTasks(this.ctx, client, referer, act.taskComponent, dryRun);
+          lines.push(`${act.name} ${tasks}`);
+        }
+        if (act.video_day) {
+          lines.push(`${act.name} ${await runVideoDay(this.ctx, client, referer, cfg, dryRun)}`);
+        }
+        if (act.lottery) {
+          lines.push(`${act.name} ${await runLottery(this.ctx, client, referer, act.lottery, dryRun)}`);
+        }
+      } catch (error) {
+        failed = true;
+        lines.push(`${act.name} 失败: ${errorMessage(error)}`);
+        if (this.ctx.loginDead.message) break;
       }
-      if (act.taskComponent) {
-        lines.push(
-          `${act.name} ${await runDiyTasks(this.ctx, client, referer, act.taskComponent, dryRun)}`,
-        );
-      }
-      if (act.video_day) {
-        lines.push(`${act.name} ${await runVideoDay(this.ctx, client, referer, cfg, dryRun)}`);
-      }
-      if (act.lottery) {
-        lines.push(
-          `${act.name} ${await runLottery(this.ctx, client, referer, act.lottery, dryRun)}`,
-        );
-      }
-      await this.ctx.runtime.sleep((1.5 + Math.random() * 2.5) * 1000);
+      if (!dryRun) await this.ctx.runtime.sleep((1.5 + Math.random() * 2.5) * 1000);
     }
-    return lines;
+    return { rc: failed ? 1 : 0, summary: lines.join('\n'), lines };
   }
 }
