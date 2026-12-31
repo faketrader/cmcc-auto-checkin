@@ -1,6 +1,10 @@
 export type JsonObject = Record<string, any>;
 export type HeadersMap = Record<string, string | string[]>;
 
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 export interface TransportRequest {
   url: string;
   method: string;
