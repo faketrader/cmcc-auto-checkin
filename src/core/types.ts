@@ -1,4 +1,4 @@
-export type JsonObject = Record<string, any>;
+export type JsonObject = Record<string, unknown>;
 export type HeadersMap = Record<string, string | string[]>;
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -73,7 +73,7 @@ export interface TaskResult<T = unknown> {
   duration_ms: number;
 }
 
-export interface OperationResult<T = any> {
+export interface OperationResult<T = unknown> {
   rc: number;
   summary: string;
   lines: string[];

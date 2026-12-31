@@ -4,6 +4,7 @@ import {
   encodeUtf8,
 } from '../core/crypto';
 import { Logger } from '../core/logger';
+import { isDrainedPackage } from '../core/flow-snapshot';
 import { MemoryStore } from '../core/state';
 import type { JsonObject, Runtime, TransportRequest, TransportResponse } from '../core/types';
 import fixture from '../../fixtures/flow_sample.json';
@@ -27,7 +28,7 @@ function assert(condition: unknown, message: string): void {
   if (!condition) throw new Error(`self-test: ${message}`);
 }
 
-function localTime(
+function beijingTime(
   year: number,
   month: number,
   day: number,
@@ -86,8 +87,8 @@ export async function runSelfTests(baseRuntime: Runtime): Promise<{ summary: str
   const quietLogger = new Logger(quiet, 'self-test');
   const sessionSummary = new SessionService(quiet, quietLogger).selfTest(new MemoryStore());
 
-  const fixtureNow = localTime(2026, 11, 20, 22, 42);
-  const snap = normalizeFlow(fixture as JsonObject, fixtureNow);
+  const fixtureNow = beijingTime(2026, 11, 20, 22, 42);
+  const snap = normalizeFlow(fixture, fixtureNow);
   assert(snap.ok === true, 'fixture ok');
   assert(snap.total.remain_mb > 3900 && snap.total.remain_mb < 4100, 'fixture total');
   assert(
@@ -95,24 +96,24 @@ export async function runSelfTests(baseRuntime: Runtime): Promise<{ summary: str
     '我方累加与接口聚合值不符',
   );
   assert(snap.packages.length === 8, 'fixture package count');
-  assert(snap.packages[0].expire === '2026-11-21 08:06:42', 'fixture 扣缴顺序');
-  const rollover = snap.packages.filter((pkg: JsonObject) => String(pkg.id).startsWith('G245489C'));
+  assert(snap.packages[0]?.expire === '2026-11-21 08:06:42', 'fixture 扣缴顺序');
+  const rollover = snap.packages.filter((pkg) => String(pkg.id).startsWith('G245489C'));
   assert(
     rollover.length === 2 &&
-      rollover.reduce((sum: number, pkg: JsonObject) => sum + pkg.total_mb, 0) === 22147,
+      rollover.reduce((sum, pkg) => sum + pkg.total_mb, 0) === 22147,
     'fixture rollover',
   );
-  assert(snap.packages.every((pkg: JsonObject) => Boolean(pkg.expire)), '每个包都必须有有效期');
+  assert(snap.packages.every((pkg) => Boolean(pkg.expire)), '每个包都必须有有效期');
   assert(
     snap.expired_last && String(snap.expired_last.expire).startsWith('2026-11-20'),
     'expired_last',
   );
   assert(
-    snap.packages.every((pkg: JsonObject) => !String(pkg.name).includes('云盘')),
+    snap.packages.every((pkg) => !String(pkg.name).includes('云盘')),
     '定向流量不该出现',
   );
   assert(
-    JSON.stringify(snap.packages.slice(2).map((pkg: JsonObject) => pkg.name)) ===
+    JSON.stringify(snap.packages.slice(2).map((pkg) => pkg.name)) ===
       JSON.stringify([
         '5元5G7天包(20261118-20261125)',
         '全家享99元套餐(2023版)20GB流量(可共享)（上月结转）',
@@ -139,7 +140,7 @@ export async function runSelfTests(baseRuntime: Runtime): Promise<{ summary: str
     ),
   ]);
   const longOrder = normalizeFlow(longTerm, fixtureNow).packages.map(
-    (pkg: JsonObject) => pkg.name,
+    (pkg) => pkg.name,
   );
   assert(
     JSON.stringify(longOrder) ===
@@ -163,8 +164,8 @@ export async function runSelfTests(baseRuntime: Runtime): Promise<{ summary: str
   ]);
   const limitedOrder = normalizeFlow(
     limited,
-    localTime(2026, 11, 27, 11, 14),
-  ).packages.map((pkg: JsonObject) => pkg.name);
+    beijingTime(2026, 11, 27, 11, 14),
+  ).packages.map((pkg) => pkg.name);
   assert(
     limitedOrder[0] === '5元5G7天包(20261125-20261202)',
     '限时等级优先顺序错误',
@@ -192,8 +193,8 @@ export async function runSelfTests(baseRuntime: Runtime): Promise<{ summary: str
   ]);
   const weekendOrder = normalizeFlow(
     weekend,
-    localTime(2026, 11, 29, 19, 54),
-  ).packages.map((pkg: JsonObject) => pkg.name);
+    beijingTime(2026, 11, 29, 19, 54),
+  ).packages.map((pkg) => pkg.name);
   assert(
     weekendOrder[0] === '1元10GB周末流量包（全国）(20261128-20261130)' &&
       weekendOrder[1] === '5元5G7天包(20261125-20261202)' &&
@@ -207,8 +208,8 @@ export async function runSelfTests(baseRuntime: Runtime): Promise<{ summary: str
       {
         planID: 'G305641',
         planName: '统一营销流量日包-100MB',
-        validDate: `2026-11-23 ${valid}:00`,
-        expireDate: `2026-11-24 ${valid}:00`,
+        validDate: `2026-11-23 ${valid}`,
+        expireDate: `2026-11-24 ${valid}`,
         expireFlag: 0,
         flowInfoRes: [
           {
@@ -233,10 +234,10 @@ export async function runSelfTests(baseRuntime: Runtime): Promise<{ summary: str
       },
     },
   };
-  const two = normalizeFlow(twice, localTime(2026, 11, 24, 7, 0));
+  const two = normalizeFlow(twice, beijingTime(2026, 11, 24, 7, 0));
   assert(two.packages.length === 2, '两次日包发放必须分成两行');
   assert(
-    JSON.stringify(two.packages.map((pkg: JsonObject) => pkg.total_mb)) === '[100,100]',
+    JSON.stringify(two.packages.map((pkg) => pkg.total_mb)) === '[100,100]',
     '日包总量错误',
   );
   assert(two.total.remain_mb === 34, '日包余量错误');
@@ -263,7 +264,7 @@ export async function runSelfTests(baseRuntime: Runtime): Promise<{ summary: str
     );
   }
   assert(
-    JSON.stringify(state.daily.map((item: JsonObject) => item.used_mb ?? null)) ===
+    Array.isArray(state.daily) && JSON.stringify(state.daily.map((item: JsonObject) => item.used_mb ?? null)) ===
       '[null,500,300]',
     '每日增量计算错误',
   );
@@ -299,7 +300,8 @@ export async function runSelfTests(baseRuntime: Runtime): Promise<{ summary: str
     '',
     1795000900,
   );
-  assert(drain.drained_last?.id === 'X' && drain.drained_last?.at === 1795000900, '用完记录错误');
+  assert(isDrainedPackage(drain.drained_last) && drain.drained_last.id === 'X' &&
+    drain.drained_last.at === 1795000900, '用完记录错误');
 
   const replayToday = formatCnDate(1795001800);
   const replay: JsonObject = {
@@ -356,7 +358,7 @@ export async function runSelfTests(baseRuntime: Runtime): Promise<{ summary: str
     '',
     1795005000,
   );
-  assert(pair.drained_last?.id === 'B', '同轮多个包归零应留到期更晚的');
+  assert(isDrainedPackage(pair.drained_last) && pair.drained_last.id === 'B', '同轮多个包归零应留到期更晚的');
 
   const retentionRuntime = quietRuntime(baseRuntime, new MemoryStore());
   const retentionCtx = createContext(retentionRuntime, new Logger(retentionRuntime, 'self-test'));
@@ -392,7 +394,7 @@ export async function runSelfTests(baseRuntime: Runtime): Promise<{ summary: str
   fetchCtx.session.noteSessionOk = () => undefined;
   const fetched = await fetchFlow(fetchCtx, {
     phone: '13800000000',
-    template: {},
+    template: { tel: '13800000000', xk: 'test' },
   });
   assert(fetched.retCode === '000000', 'fetch 未重签重试');
   assert(invalidations.length === 1, 'fetch 应失效缓存一次');
@@ -402,7 +404,7 @@ export async function runSelfTests(baseRuntime: Runtime): Promise<{ summary: str
   return { summary, total: snap.total };
 }
 
-function makeTotal(total: number, used: number): JsonObject {
+function makeTotal(total: number, used: number) {
   return {
     total_mb: total,
     used_mb: used,

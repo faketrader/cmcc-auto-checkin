@@ -1,17 +1,25 @@
-import { CheckinConfig } from '../core/config';
+import type { CheckinConfig } from '../core/config';
 import {
-  aesCbcDecrypt,
   aesCbcEncrypt,
-  base64DecodeBytes,
   base64EncodeBytes,
-  decodeUtf8,
+  decodeEncryptedJson,
   encodeUtf8,
   md5Hex,
   randomInt,
 } from '../core/crypto';
 import { errorMessage } from '../core/errors';
 import { asNumber, roundTo } from '../core/format';
+import {
+  type FlowAmounts,
+  type FlowPackage,
+  type FlowSnapshot,
+  isDrainedPackage,
+  isFlowSnapshot,
+} from '../core/flow-snapshot';
 import { HttpClient } from '../core/http';
+import { isPhone } from '../core/state';
+import { sendBark } from './notifications';
+import { parseProfile } from './profile';
 import {
   SALT,
   TOK_IV,
@@ -23,7 +31,7 @@ import {
   formatCnDate,
   formatCnDateTime,
 } from '../core/time';
-import type { JsonObject, OperationResult } from '../core/types';
+import { isRecord, type JsonObject, type OperationResult } from '../core/types';
 import type { ServiceContext } from './context';
 
 export const FLOW_HOST = 'clientaccess.10086.cn';
@@ -62,42 +70,16 @@ const LIMITED_RE = /日包|天包|周末|小时|周包|闲时|快餐/;
 export function flowCookieOf(setCookie: string): string {
   const keep: string[] = [];
   for (const name of ['JSESSIONID', 'UID', 'ticketID']) {
-    const match = new RegExp(`${name}=([^;,\\s]+)`).exec(setCookie);
+    const match = new RegExp(`(?:^|[;,]\\s*)${name}=([^;,\\s]+)`).exec(setCookie);
     if (match) keep.push(`${name}=${match[1]}`);
   }
   return keep.join('; ');
 }
 
 export function decryptFlowResponse(raw: string): JsonObject {
-  let text = raw.trim();
-  for (let round = 0; round < 2; round++) {
-    let plain = '';
-    try {
-      const first = base64DecodeBytes(text);
-      const candidates: Uint8Array[] = [first];
-      try {
-        const inner = decodeUtf8(first);
-        if (inner && /^[A-Za-z0-9+/=\s]+$/.test(inner)) {
-          candidates.push(base64DecodeBytes(inner));
-        }
-      } catch {
-        // Single-layer ciphertext is binary.
-      }
-      for (const encrypted of candidates) {
-        try {
-          plain = decodeUtf8(aesCbcDecrypt(FLOW_RESP_KEY, TOK_IV, encrypted));
-          if (plain.startsWith('{')) return JSON.parse(plain) as JsonObject;
-        } catch {
-          // Try the next layer.
-        }
-      }
-    } catch {
-      break;
-    }
-    if (!plain) break;
-    text = plain;
-  }
-  throw new Error(`响应解不开: ${JSON.stringify(raw.slice(0, 60))}`);
+  const decoded = decodeEncryptedJson(raw, FLOW_RESP_KEY, TOK_IV);
+  if (!decoded) throw new Error('流量响应解密或解析失败');
+  return decoded;
 }
 
 export async function queryFlow(
@@ -146,6 +128,7 @@ export async function queryFlow(
     headers,
     body: base64EncodeBytes(aesCbcEncrypt(TOK_KEY, TOK_IV, encodeUtf8(plain))),
     timeoutMs: timeoutSeconds * 1000,
+    allowRedirects: false,
   });
   if (response.statusCode !== 200) throw new Error(`HTTP ${response.statusCode}`);
   return decryptFlowResponse(response.body);
@@ -157,10 +140,10 @@ export async function fetchFlow(
   timeoutSeconds = 25,
   policy?: string,
 ): Promise<JsonObject> {
-  const phone = String(profile.phone || '');
+  const { phone, template } = parseProfile(profile);
   let err = '';
   for (let attempt = 0; attempt < 2; attempt++) {
-    const cookie = await ctx.session.mintCookie(profile);
+    const cookie = await ctx.session.mintCookie(profile, timeoutSeconds, policy);
     if (!cookie) {
       const hint = ctx.session.lastErrorHint();
       err =
@@ -171,75 +154,79 @@ export async function fetchFlow(
     const out = await queryFlow(
       ctx,
       cookie,
-      (profile.template || {}) as JsonObject,
+      template,
       timeoutSeconds,
       policy,
     );
     const code = String(out.retCode);
-    if (code === '000000') {
-      ctx.session.noteSessionOk(phone);
-      return out;
-    }
+    if (code === '000000') return out;
     err = `${code} ${out.retDesc || ''}`.trim();
     if (!FLOW_SESSION_DEAD.has(code)) break;
-    ctx.session.invalidateMinted(phone);
+    ctx.session.invalidateMinted(phone, cookie);
   }
   throw new Error(err || '现签会话失败');
 }
 
 export function flowMb(value: unknown, unit: unknown): number {
   const parsed = asNumber(value, Number.NaN);
-  if (!Number.isFinite(parsed)) return 0;
-  return parsed * (FLOW_UNIT[String(unit)] ?? 1);
+  const multiplier = FLOW_UNIT[String(unit)];
+  if (parsed < 0 || !multiplier || !Number.isFinite(parsed * multiplier)) {
+    throw new Error('流量数值或单位无效');
+  }
+  return parsed * multiplier;
 }
 
-export interface FlowEntry {
-  id: string;
-  name: string;
+export interface FlowEntry extends FlowPackage {
   valid: string;
-  expire: string;
   expired: boolean;
-  total_mb: number;
-  used_mb: number;
-  remain_mb: number;
 }
 
-export function flowEntries(out: JsonObject): FlowEntry[] {
-  const result = out.rspBody?.newPlanRemainQryRes || {};
+function flowList(out: unknown): Record<string, unknown> {
+  const body = isRecord(out) ? out.rspBody : undefined;
+  const result = isRecord(body) ? body.newPlanRemainQryRes : undefined;
+  const list = isRecord(result) ? result.planRemianFlowListRes : undefined;
+  if (!isRecord(list)) throw new Error('流量响应缺少套餐信息');
+  return list;
+}
+
+function flowRecords(value: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(value) || !value.length || !value.every(isRecord)) {
+    throw new Error('流量套餐明细为空或无效');
+  }
+  return value;
+}
+
+function readEntries(list: Record<string, unknown>): FlowEntry[] {
   const rows: FlowEntry[] = [];
-  for (const group of result.planRemianFlowListRes?.planRemianFlowRes || []) {
+  for (const group of flowRecords(list.planRemianFlowRes)) {
     if (String(group.flowtype) !== '0') continue;
-    for (const plan of group.planRemianFlowInfoRes || []) {
-      const flows = plan.flowInfoRes || [];
-      if (!flows.length) continue;
+    for (const plan of flowRecords(group.planRemianFlowInfoRes)) {
+      const amounts: FlowAmounts = { total_mb: 0, used_mb: 0, remain_mb: 0 };
+      for (const flow of flowRecords(plan.flowInfoRes)) {
+        amounts.total_mb += flowMb(flow.totalRes, flow.unit);
+        amounts.used_mb += flowMb(flow.usedRes, flow.unit);
+        amounts.remain_mb += flowMb(flow.remainRes, flow.unit);
+      }
+      const name = String(plan.planName || '').trim();
+      const valid = String(plan.validDate || '').trim();
+      const id = [plan.planID, valid].filter(Boolean).join('|') || name;
+      if (!id) throw new Error('流量套餐缺少标识');
       rows.push({
-        id:
-          [plan.planID, plan.validDate].filter(Boolean).join('|') ||
-          plan.planName ||
-          '',
-        name: String(plan.planName || '').trim(),
-        valid: String(plan.validDate || '').trim(),
-        expire: String(plan.expireDate || '').trim(),
+        id, name, valid, ...amounts,
+        expire: String(plan.expireDate || '').trim().replace('T', ' '),
         expired: String(plan.expireFlag) === '1',
-        total_mb: flows.reduce(
-          (sum: number, flow: JsonObject) => sum + flowMb(flow.totalRes, flow.unit),
-          0,
-        ),
-        used_mb: flows.reduce(
-          (sum: number, flow: JsonObject) => sum + flowMb(flow.usedRes, flow.unit),
-          0,
-        ),
-        remain_mb: flows.reduce(
-          (sum: number, flow: JsonObject) => sum + flowMb(flow.remainRes, flow.unit),
-          0,
-        ),
       });
     }
   }
+  if (!rows.length) throw new Error('流量响应缺少通用套餐');
   return rows;
 }
 
-function flowPackage(entry: FlowEntry): JsonObject {
+export function flowEntries(out: unknown): FlowEntry[] {
+  return readEntries(flowList(out));
+}
+
+function flowPackage(entry: FlowEntry): FlowPackage {
   return {
     id: entry.id,
     name: entry.name,
@@ -254,22 +241,22 @@ function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-export function normalizeFlow(out: JsonObject, nowValue?: number): JsonObject {
-  const now = nowValue ?? Date.now() / 1000;
-  const result = out.rspBody?.newPlanRemainQryRes || {};
-  const list = result.planRemianFlowListRes || {};
+function summarizeFlow(out: unknown, now: number) {
+  const list = flowList(out);
   const nowString = formatCnDateTime(now);
-  const rows = flowEntries(out);
-  const gone = rows.filter(
-    (row) => row.expired || (row.expire && row.expire < nowString),
-  );
-  const goneSet = new Set(gone);
-  const live = rows.filter((row) => !goneSet.has(row));
+  const rows = readEntries(list);
+  const live: FlowEntry[] = [];
+  const expiredIds = new Set<string>();
   let lastGone: FlowEntry | undefined;
-  for (const row of gone) {
-    if (!lastGone || row.expire > lastGone.expire) lastGone = row;
+  for (const row of rows) {
+    if (row.expired || (row.expire && row.expire < nowString)) {
+      expiredIds.add(row.id);
+      if (!lastGone || row.expire > lastGone.expire) lastGone = row;
+    } else {
+      live.push(row);
+    }
   }
-  const liveSorted = [...live].sort((a, b) => {
+  live.sort((a, b) => {
     const tier = Number(!LIMITED_RE.test(a.name)) - Number(!LIMITED_RE.test(b.name));
     if (tier) return tier;
     const expire = compareStrings(a.expire || '9999', b.expire || '9999');
@@ -280,7 +267,7 @@ export function normalizeFlow(out: JsonObject, nowValue?: number): JsonObject {
     if (valid) return valid;
     return b.remain_mb - a.remain_mb;
   });
-  return {
+  const snapshot = {
     updated_at: Math.trunc(now),
     ok: true,
     error: null,
@@ -288,100 +275,106 @@ export function normalizeFlow(out: JsonObject, nowValue?: number): JsonObject {
       total_mb: roundTo(live.reduce((sum, row) => sum + row.total_mb, 0), 1),
       used_mb: roundTo(live.reduce((sum, row) => sum + row.used_mb, 0), 1),
       remain_mb: roundTo(live.reduce((sum, row) => sum + row.remain_mb, 0), 1),
-      server_remain_mb: flowMb(list.limiteRemainNum, list.unit),
+      server_remain_mb: list.limiteRemainNum == null ? 0 : flowMb(list.limiteRemainNum, list.unit),
     },
-    packages: liveSorted.map(flowPackage),
+    packages: live.map(flowPackage),
     expired_last: lastGone ? flowPackage(lastGone) : null,
-  };
+  } satisfies FlowSnapshot;
+  return { snapshot, expiredIds };
 }
 
-async function flowNotify(
-  ctx: ServiceContext,
-  barkUrl: string,
-  title: string,
-  body: string,
-): Promise<void> {
-  if (!barkUrl) return;
-  try {
-    const client = new HttpClient(ctx.runtime);
-    const url = `${barkUrl.replace(/\/+$/, '')}/${encodeURIComponent(title)}/${encodeURIComponent(body)}`;
-    await client.get(url, { timeoutMs: 10000 });
-  } catch {
-    // Best-effort Bark delivery, matching the reference widget refresher.
-  }
+export function normalizeFlow(out: unknown, now = Date.now() / 1000) {
+  return summarizeFlow(out, now).snapshot;
+}
+
+interface DailyUsage {
+  d: string;
+  cum_mb: number;
+  used_mb?: number;
+}
+
+function isDailyUsage(value: unknown): value is DailyUsage {
+  return isRecord(value) && typeof value.d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value.d) &&
+    Number.isFinite(value.cum_mb) && (value.used_mb === undefined || Number.isFinite(value.used_mb));
+}
+
+type PackageBalance = Omit<FlowPackage, 'used_mb'>;
+type FlowReport = Pick<FlowSnapshot, 'total' | 'drained_last' | 'avg_daily_mb_7d'> & {
+  packages: PackageBalance[];
+};
+
+function isPackageBalance(value: unknown): value is PackageBalance {
+  return isRecord(value) && typeof value.id === 'string' && typeof value.name === 'string' &&
+    typeof value.expire === 'string' && Number.isFinite(value.total_mb) && Number.isFinite(value.remain_mb);
 }
 
 export async function snapshotAndPush(
   ctx: ServiceContext,
-  snap: JsonObject,
+  snap: FlowReport,
   state: JsonObject,
   _tail: string,
   barkUrl: string,
   now: number,
+  { policy, expiredIds }: { policy?: string; expiredIds?: ReadonlySet<string> } = {},
 ): Promise<void> {
   const today = formatCnDate(now);
-  const daily: JsonObject[] = Array.isArray(state.daily)
-    ? state.daily.filter((entry) => entry.d !== today)
-    : [];
-  const entry: JsonObject = {
+  const daily: DailyUsage[] = Array.isArray(state.daily)
+    ? state.daily.filter(isDailyUsage).filter((item) => item.d < today).slice(-29) : [];
+  const entry: DailyUsage = {
     d: today,
     cum_mb: roundTo(snap.total.used_mb, 1),
   };
   const previous = daily.length ? daily[daily.length - 1] : undefined;
-  if (previous && Object.prototype.hasOwnProperty.call(previous, 'cum_mb')) {
-    entry.used_mb = roundTo(
-      Math.max(0, Number(entry.cum_mb) - Number(previous.cum_mb)),
-      1,
-    );
+  // The carrier resets the counter each month. Don't report a multi-day gap as
+  // one day's consumption when a refresh was missed.
+  if (previous && previous.d === formatCnDate(now - 86400)) {
+    const baseline = previous.d.slice(0, 7) === today.slice(0, 7) ? previous.cum_mb : 0;
+    entry.used_mb = roundTo(Math.max(0, entry.cum_mb - baseline), 1);
   }
+  const weekStart = formatCnDate(now - 7 * 86400);
+  const used = daily.filter((item) => item.d >= weekStart)
+    .map((item) => item.used_mb).filter((value) => value !== undefined);
   daily.push(entry);
-  state.daily = daily.slice(-30);
-  const used = (state.daily as JsonObject[])
-    .filter((item) => item.d !== today && item.used_mb !== undefined)
-    .slice(-7)
-    .map((item) => Number(item.used_mb));
+  state.daily = daily;
   snap.avg_daily_mb_7d = used.length
     ? roundTo(used.reduce((sum, value) => sum + value, 0) / used.length, 1)
     : null;
 
-  if (!state.pushes || typeof state.pushes !== 'object') state.pushes = {};
-  const pushes = state.pushes as JsonObject;
-  const remain = Number(snap.total.remain_mb);
-  const total = Number(snap.total.total_mb);
+  const pushes = isRecord(state.pushes) ? state.pushes : {};
+  state.pushes = pushes;
+  const { remain_mb: remain, total_mb: total } = snap.total;
   if (
-    total &&
+    barkUrl && total &&
     (remain < total * 0.1 || remain < 1024) &&
     pushes.low !== today
   ) {
-    await flowNotify(
+    const sent = await sendBark(
       ctx,
       barkUrl,
       '流量快用完了',
       `剩余 ${Math.round(remain)} MB（${Math.round((remain / total) * 100)}%），共 ${(total / 1024).toFixed(1)} GB`,
+      policy,
     );
-    pushes.low = today;
+    if (sent) pushes.low = today;
   }
 
   const nowString = formatCnDateTime(now);
-  const before = new Map<string, JsonObject>();
+  const before = new Map<string, PackageBalance>();
   for (const item of Array.isArray(state.packages) ? state.packages : []) {
-    before.set(String(item.id), item);
+    if (isPackageBalance(item)) before.set(item.id, item);
   }
-  let drained: JsonObject | undefined =
-    state.drained_last && typeof state.drained_last === 'object'
-      ? state.drained_last
-      : undefined;
+  const balances = new Map(snap.packages.map((pkg) => [pkg.id, pkg.remain_mb]));
+  let drained = isDrainedPackage(state.drained_last) ? state.drained_last : undefined;
   for (const [pid, old] of before) {
-    if (Number(old.remain_mb) <= 0) continue;
-    const current = (snap.packages as JsonObject[]).find((item) => item.id === pid);
-    const nowRemain = current ? Number(current.remain_mb) : undefined;
+    // expireFlag can invalidate a package before its scheduled expiry date.
+    if (old.remain_mb <= 0 || expiredIds?.has(pid)) continue;
+    const nowRemain = balances.get(pid);
     if (nowRemain !== undefined && nowRemain > 0) continue;
-    const expire = String(old.expire || '');
+    const expire = old.expire;
     if (nowRemain === undefined && expire && expire <= nowString) continue;
-    const name = String(old.name || pid);
+    const name = old.name || pid;
     const key = `done:${pid}`;
-    if (!pushes[key]) {
-      await flowNotify(ctx, barkUrl, '流量包用完了', name);
+    if (barkUrl && !pushes[key] && await sendBark(ctx, barkUrl, '流量包用完了', name, policy)) {
       pushes[key] = today;
     }
     const candidate = {
@@ -393,16 +386,15 @@ export async function snapshotAndPush(
     };
     if (
       !drained ||
-      Number(candidate.at) > Number(drained.at) ||
-      (Number(candidate.at) === Number(drained.at) &&
-        candidate.expire >= String(drained.expire || ''))
+      candidate.at > drained.at ||
+      (candidate.at === drained.at && candidate.expire >= (drained.expire || ''))
     ) {
       drained = candidate;
       state.drained_last = candidate;
     }
   }
   state.packages = snap.packages;
-  if (drained && now - Number(drained.at) < 7 * 86400) {
+  if (drained && now - drained.at < 7 * 86400) {
     snap.drained_last = drained;
   }
 }
@@ -418,7 +410,7 @@ function flowSnapshotIndexKey(tail: string): string {
 export function writeFlowSnapshot(
   ctx: ServiceContext,
   tail: string,
-  snap: JsonObject,
+  snap: FlowSnapshot | JsonObject,
   now: number,
 ): string {
   const nowMs = Math.trunc(now * 1000);
@@ -454,9 +446,12 @@ export class FlowService {
     const dry = Boolean(options.dryRun);
     const force = Boolean(options.force);
     const phone = cfg.phone;
-    if (!phone) {
-      return { rc: 2, summary: 'config 里没有 phone', lines: ['config 里没有 phone'] };
+    if (!isPhone(phone)) {
+      const message = '流量查询需要合法手机号';
+      log.error(message);
+      return { rc: 2, summary: message, lines: [message] };
     }
+    this.ctx.store.bindPhone(phone);
     const tail = phone.slice(-4);
     const now = this.ctx.runtime.now();
     const parts = cnDateParts(now);
@@ -476,7 +471,6 @@ export class FlowService {
         };
       }
     }
-    this.ctx.store.bindPhone(phone);
     const state = this.ctx.store.flowState(tail);
     const blocked = this.ctx.session.riskBlockedUntil(phone);
     if (blocked > now) {
@@ -485,52 +479,46 @@ export class FlowService {
       return { rc: 0, summary: message, lines: [message], data: { skipped: 'risk' } };
     }
     if (!dry && this.ctx.runtime.syncFlowWidget) {
-      const syncMessage = this.ctx.runtime.syncFlowWidget(state, tail);
+      const syncMessage = this.ctx.runtime.syncFlowWidget(state, this.ctx.store.slotForPhone(phone));
       if (syncMessage) {
         if (syncMessage.startsWith('同步')) log.error(syncMessage);
         else log.info(syncMessage);
       }
     }
-    let snap: JsonObject;
+    let snap: FlowSnapshot;
+    let expiredIds: ReadonlySet<string>;
+    const policy = cfg.network_policy || undefined;
     try {
       const profile = this.ctx.session.profileForConfig(cfg);
       if (!profile) throw new Error('没有可用的会话模板或 profile');
-      snap = normalizeFlow(
-        await fetchFlow(this.ctx, profile, 25, cfg.network_policy || undefined),
-        now,
-      );
+      if (String(profile.phone) !== phone) throw new Error('会话模板与账号手机号不符');
+      const response = await fetchFlow(this.ctx, profile, 25, policy);
+      ({ snapshot: snap, expiredIds } = summarizeFlow(response, this.ctx.runtime.now()));
       snap.phone_tail = tail;
+      this.ctx.session.noteSessionOk(phone);
     } catch (error) {
-      state.fail = Number(state.fail || 0) + 1;
-      this.ctx.store.saveFlowState(tail, state);
-      let previous: JsonObject;
-      try {
-        previous = this.ctx.store.getJson<JsonObject>(`flow-latest:${tail}`, {});
-        previous.ok = false;
-        previous.error = errorMessage(error);
-      } catch {
-        previous = {
-          updated_at: 0,
-          ok: false,
-          error: errorMessage(error),
-          phone_tail: tail,
-        };
-      }
-      log.error(`抓取失败(${state.fail}): ${errorMessage(error)}`);
-      if (state.fail === 3) {
-        await flowNotify(this.ctx, cfg.bark_url, '流量刷新连续失败', errorMessage(error));
-      }
-      if (!dry) {
-        writeFlowSnapshot(this.ctx, tail, previous, now);
-        pruneFlowSnapshots(this.ctx, tail, now);
-        this.ctx.store.saveFlowState(tail, state);
-      }
-      return {
-        rc: 1,
-        summary: `抓取失败(${state.fail}): ${errorMessage(error)}`,
-        lines: [`抓取失败(${state.fail}): ${errorMessage(error)}`],
-        data: previous,
+      const message = errorMessage(error);
+      const last = this.latest(tail);
+      const previous = {
+        ...(isFlowSnapshot(last, tail) ? last : { updated_at: 0 }),
+        phone_tail: tail,
+        ok: false,
+        error: message,
       };
+      const failures = asNumber(state.fail) + 1;
+      const summary = dry ? `抓取失败: ${message}` : `抓取失败(${failures}): ${message}`;
+      log.error(summary);
+      if (!dry) {
+        state.fail = failures;
+        this.ctx.store.saveFlowState(tail, state);
+        if (failures === 3 && cfg.bark_url) {
+          await sendBark(this.ctx, cfg.bark_url, '流量刷新连续失败', message, policy);
+        }
+        const failedAt = this.ctx.runtime.now();
+        writeFlowSnapshot(this.ctx, tail, previous, failedAt);
+        pruneFlowSnapshots(this.ctx, tail, failedAt);
+      }
+      return { rc: 1, summary, lines: [summary], data: previous };
     }
 
     const recovered = Number(state.fail || 0) >= 3;
@@ -541,7 +529,8 @@ export class FlowService {
       state,
       tail,
       dry ? '' : cfg.bark_url,
-      now,
+      snap.updated_at,
+      { policy, expiredIds },
     );
     snap.error = null;
     if (dry) {
@@ -550,16 +539,18 @@ export class FlowService {
       return { rc: 0, summary, lines: summary.split('\n'), data: snap };
     }
     this.ctx.store.saveFlowState(tail, state);
-    if (recovered) {
-      await flowNotify(
+    if (recovered && cfg.bark_url) {
+      await sendBark(
         this.ctx,
         cfg.bark_url,
         '流量刷新已恢复',
         `剩余 ${Math.round(snap.total.remain_mb)} MB`,
+        policy,
       );
     }
-    const path = writeFlowSnapshot(this.ctx, tail, snap, now);
-    pruneFlowSnapshots(this.ctx, tail, now);
+    const writtenAt = this.ctx.runtime.now();
+    const path = writeFlowSnapshot(this.ctx, tail, snap, writtenAt);
+    pruneFlowSnapshots(this.ctx, tail, writtenAt);
     const summary = `OK 剩余 ${Math.round(snap.total.remain_mb)} MB / ${snap.packages.length} 个包 → ${path}`;
     log.info(summary);
     return {

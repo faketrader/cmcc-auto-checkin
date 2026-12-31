@@ -6,6 +6,7 @@ import {
   encodeUtf8,
 } from '../src/core/crypto';
 import { CheckinConfig } from '../src/core/config';
+import { isFlowSnapshot } from '../src/core/flow-snapshot';
 import { HttpClient } from '../src/core/http';
 import { parseQuery, parseUrl } from '../src/core/url';
 import fixture from '../fixtures/flow_sample.json';
@@ -20,6 +21,9 @@ import {
   FlowService,
   FLOW_RESP_KEY,
   FLOW_URL,
+  flowCookieOf,
+  normalizeFlow,
+  snapshotAndPush,
 } from '../src/services/flow';
 import { SeedService } from '../src/services/seed';
 import {
@@ -27,8 +31,8 @@ import {
   RESP_KEY,
   REFRESH_PATH,
   SESSION_UA,
+  TOK_IV,
 } from '../src/services/session';
-import { TOK_IV } from '../src/services/session';
 import { createTestContext, header, MockRuntime, response } from './helpers';
 import { MockCloud, bearerCookie, createCloudRuntime } from './cloud';
 
@@ -176,6 +180,7 @@ test('flow service refreshes, writes rotated snapshots and reuses minted session
     if (request.url === `https://client.app.coc.10086.cn${REFRESH_PATH}`) {
       autoLoginCalls++;
       assert.equal(request.method, 'POST');
+      assert.equal(request.policy, 'direct');
       assert.equal(header(request, 'user-agent'), SESSION_UA);
       assert.match(header(request, 'x-sign'), /^[0-9a-f]{32}$/);
       return response(
@@ -195,6 +200,7 @@ test('flow service refreshes, writes rotated snapshots and reuses minted session
     }
     if (request.url === FLOW_URL) {
       flowCalls++;
+      assert.equal(request.policy, 'direct');
       assert.equal(header(request, 'x-qen'), '2');
       assert.match(header(request, 'cookie'), /JSESSIONID=flow-session/);
       assert.match(header(request, 'x-token'), /^[A-Za-z0-9+/=]+$/);
@@ -210,15 +216,19 @@ test('flow service refreshes, writes rotated snapshots and reuses minted session
     phone: '15100000000',
     app_token: '',
     session_template: { tel: '15100000000', xk: 'xk-flow', st: 2 },
+    network_policy: 'direct',
   });
   const service = new FlowService(ctx);
   const first = await service.run(cfg);
   assert.equal(first.rc, 0);
+  assert.ok(isFlowSnapshot(first.data, cfg.tail()));
   assert.equal(first.data.packages.length, 8);
   assert.equal(first.data.total.remain_mb, 3977);
   assert.equal(autoLoginCalls, 1);
   assert.equal(flowCalls, 1);
-  assert.equal(service.latest('0000')?.total.remain_mb, 3977);
+  const latest = service.latest('0000');
+  assert.ok(isFlowSnapshot(latest, cfg.tail()));
+  assert.equal(latest.total.remain_mb, 3977);
   assert.deepEqual(service.listSnapshots('0000').length, 1);
 
   runtime.currentNow += 900;
@@ -413,5 +423,184 @@ test('flow run records failure state and failed snapshot when profile is missing
   const latest = JSON.parse(runtime.store.get('flow-latest:0000') || '{}');
   assert.equal(latest.ok, false);
   assert.match(String(latest.error), /profile/);
+  assert.equal(latest.updated_at, 0);
+  assert.equal(latest.phone_tail, '0000');
   assert.equal(runtime.transport.calls.length, 0);
+});
+
+test('flow dry run failure leaves counters, snapshots and notifications untouched', async () => {
+  const runtime = new MockRuntime(() => response(200, {}), { now: NOW });
+  const { ctx } = createTestContext(runtime);
+  const state = { fail: 2, pushes: {}, daily: [] };
+  ctx.store.saveFlowState('0000', state);
+  const result = await new FlowService(ctx).run(
+    new CheckinConfig({ phone: '15100000000', bark_url: 'https://push.example.test/device' }),
+    { dryRun: true },
+  );
+  assert.equal(result.rc, 1);
+  assert.deepEqual(ctx.store.flowState('0000'), state);
+  assert.equal(runtime.store.get('flow-latest:0000'), undefined);
+  assert.equal(runtime.transport.calls.length, 0);
+});
+
+test('flow retries using a concurrently renewed session and a dry run leaves flow data alone', async () => {
+  const phone = '15100000000';
+  const runtime = new MockRuntime((request) => {
+    assert.equal(request.url, FLOW_URL);
+    if (header(request, 'cookie') === 'JSESSIONID=old') {
+      ctx.session.recordMintOk(phone, 'JSESSIONID=new');
+      return response(200, encrypted(FLOW_RESP_KEY, TOK_IV, { retCode: '410000' }));
+    }
+    assert.equal(header(request, 'cookie'), 'JSESSIONID=new');
+    return response(200, encrypted(FLOW_RESP_KEY, TOK_IV, fixture));
+  }, { now: Date.UTC(2026, 10, 20, 14, 42) / 1000 });
+  const { ctx } = createTestContext(runtime);
+  ctx.session.recordMintOk(phone, 'JSESSIONID=old');
+  const state = { fail: 3, daily: [], pushes: {} };
+  ctx.store.saveFlowState('0000', state);
+  const result = await new FlowService(ctx).run(new CheckinConfig({
+    phone, session_template: { tel: phone, xk: 'flow-xk' },
+    bark_url: 'https://push.example.test/device',
+  }), { dryRun: true });
+  assert.equal(result.rc, 0, result.summary);
+  assert.equal(ctx.session.reusableCookie(phone), 'JSESSIONID=new');
+  assert.deepEqual(ctx.store.flowState('0000'), state);
+  assert.equal(runtime.store.get('flow-latest:0000'), undefined);
+  assert.equal(runtime.transport.calls.length, 2);
+});
+
+test('an incomplete plan response cannot erase the last good snapshot or send a false alert', async () => {
+  const runtime = new MockRuntime(
+    () => response(200, encrypted(FLOW_RESP_KEY, TOK_IV, { retCode: '000000', rspBody: {} })),
+    { now: NOW },
+  );
+  const { ctx } = createTestContext(runtime);
+  const cfg = new CheckinConfig({
+    phone: '15100000000',
+    session_template: { tel: '15100000000', xk: 'flow-xk' },
+    bark_url: 'https://push.example.test/device',
+  });
+  ctx.session.mintCookie = async () => 'JSESSIONID=test';
+  const previous = {
+    updated_at: NOW - 900,
+    ok: true,
+    phone_tail: '0000',
+    total: { total_mb: 1500, used_mb: 250, remain_mb: 1250 },
+    packages: [{ id: 'A', name: '月包', total_mb: 1500, used_mb: 250, remain_mb: 1250, expire: '' }],
+  };
+  ctx.store.setJson('flow-latest:0000', previous);
+  ctx.store.saveFlowState('0000', { packages: previous.packages });
+  const service = new FlowService(ctx);
+  const result = await service.run(cfg);
+  assert.equal(result.rc, 1);
+  assert.equal(service.latest('0000')?.ok, false);
+  assert.equal(service.latest('0000')?.updated_at, previous.updated_at);
+  assert.deepEqual(service.latest('0000')?.total, previous.total);
+  assert.equal(ctx.store.flowState('0000').drained_last, undefined);
+  assert.deepEqual(runtime.transport.calls.map((request) => request.url), [FLOW_URL]);
+});
+
+test('flow rejects malformed quantities, preserves zero and reads only exact cookie names', () => {
+  const packet = (remainRes: unknown) => ({
+    rspBody: { newPlanRemainQryRes: { planRemianFlowListRes: { planRemianFlowRes: [{
+      flowtype: '0',
+      planRemianFlowInfoRes: [{
+        planID: 'X', planName: '月包', expireDate: '2027-01-01 00:00:00',
+        flowInfoRes: [{ totalRes: '1', usedRes: '1', remainRes, unit: '04' }],
+      }],
+    }] } } },
+  });
+  for (const invalid of [null, '', 'NaN', undefined, -1]) {
+    assert.throws(() => normalizeFlow(packet(invalid), NOW), /流量/);
+  }
+  assert.equal(normalizeFlow(packet(0), NOW).total.total_mb, 1024);
+  assert.equal(normalizeFlow(packet(0), NOW).total.remain_mb, 0);
+  assert.equal(
+    flowCookieOf('XJSESSIONID=other; JSESSIONID=correct; GUID=wrong; UID=user'),
+    'JSESSIONID=correct; UID=user',
+  );
+});
+
+test('Bark flow alerts require public HTTPS and do not forward data across redirects', async () => {
+  const runtime = new MockRuntime(() => response(302, '', { Location: 'https://other.example.test' }));
+  const { ctx } = createTestContext(runtime);
+  const snap = { total: { total_mb: 2000, remain_mb: 100, used_mb: 1900 }, packages: [] };
+  for (const url of ['http://push.example.test/device', 'https://127.0.0.1/device']) {
+    await snapshotAndPush(ctx, snap, {}, '0000', url, NOW);
+  }
+  assert.equal(runtime.transport.calls.length, 0);
+  const url = 'https://push.example.test/device';
+  await snapshotAndPush(ctx, snap, {}, '0000', url, NOW);
+  assert.equal(runtime.transport.calls.length, 1);
+  const [call] = runtime.transport.calls;
+  assert.equal(call?.url, url);
+  assert.equal(call?.method, 'POST');
+  assert.equal(JSON.parse(call?.body || '{}').title, '流量快用完了');
+});
+
+test('flow resets monthly usage, skips missing days and averages only the previous week', async () => {
+  const runtime = new MockRuntime(() => response(500));
+  const { ctx } = createTestContext(runtime);
+  const state = {
+    daily: [
+      { d: '2026-12-20', cum_mb: 2000, used_mb: 1000 },
+      { d: '2026-12-31', cum_mb: 5000, used_mb: 120 },
+    ],
+  };
+  const snap = {
+    total: { total_mb: 5000, remain_mb: 4960, used_mb: 40 },
+    packages: [], avg_daily_mb_7d: null,
+  };
+  const first = Date.UTC(2026, 11, 31, 16) / 1000;
+  await snapshotAndPush(ctx, snap, state, '0000', '', first);
+  assert.equal(state.daily[state.daily.length - 1]?.used_mb, 40);
+  assert.equal(snap.avg_daily_mb_7d, 120);
+  snap.total.used_mb = 320;
+  await snapshotAndPush(ctx, snap, state, '0000', '', first + 2 * 86400);
+  assert.equal(state.daily[state.daily.length - 1]?.used_mb, undefined);
+  assert.equal(snap.avg_daily_mb_7d, 80);
+});
+
+test('flow refresh after a delayed response distinguishes a lapsed package from a spent package', async () => {
+  const before = Date.UTC(2026, 11, 31, 15, 59, 58) / 1000;
+  const now = before + 4;
+  const packet = {
+    retCode: '000000',
+    rspBody: { newPlanRemainQryRes: { planRemianFlowListRes: { planRemianFlowRes: [{
+      flowtype: '0',
+      planRemianFlowInfoRes: [
+        { planID: 'X', planName: '日包', expireDate: '2027-01-01T00:00:00',
+          flowInfoRes: [{ totalRes: 100, usedRes: 0, remainRes: 100, unit: '03' }] },
+        { planID: 'Y', planName: '月包', expireDate: '2027-02-01 00:00:00',
+          flowInfoRes: [{ totalRes: 1500, usedRes: 0, remainRes: 1500, unit: '03' }] },
+        { planID: 'Z', planName: '周末包', expireDate: '2027-01-05 00:00:00', expireFlag: 0,
+          flowInfoRes: [{ totalRes: 500, usedRes: 0, remainRes: 500, unit: '03' }] },
+      ],
+    }] } } },
+  };
+  const runtime = new MockRuntime(() => {
+    runtime.currentNow = now;
+    return response(200, encrypted(FLOW_RESP_KEY, TOK_IV, packet));
+  }, { now: before });
+  const { ctx } = createTestContext(runtime);
+  ctx.session.mintCookie = async () => 'JSESSIONID=test';
+  const cfg = new CheckinConfig({
+    phone: '15100000000',
+    session_template: { tel: '15100000000', xk: 'flow-xk' },
+    bark_url: 'https://push.example.test/device',
+  });
+  ctx.store.saveFlowState('0000', { packages: normalizeFlow(packet, before).packages });
+  // The carrier can invalidate a plan ahead of its originally scheduled expiry.
+  const groups = packet.rspBody.newPlanRemainQryRes.planRemianFlowListRes.planRemianFlowRes;
+  for (const plan of groups[0]?.planRemianFlowInfoRes || []) {
+    if (plan.planID === 'Z') plan.expireFlag = 1;
+  }
+  const result = await new FlowService(ctx).run(cfg);
+  assert.equal(result.rc, 0);
+  assert.ok(isFlowSnapshot(result.data, cfg.tail()));
+  assert.equal(result.data.updated_at, now);
+  assert.equal(result.data.total.remain_mb, 1500);
+  assert.equal(result.data.expired_last?.id, 'Z');
+  assert.equal(result.data.drained_last, undefined);
+  assert.equal(runtime.transport.calls.length, 1);
 });
