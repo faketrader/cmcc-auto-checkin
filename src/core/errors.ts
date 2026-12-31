@@ -31,7 +31,7 @@ export class HttpStatusError extends AppError {
 
   constructor(response: TransportResponse, message?: string) {
     super(
-      message || `HTTP ${response.statusCode}: ${String(response.body || '').slice(0, 200)}`,
+      message || `HTTP ${response.statusCode}`,
       `HTTP_${response.statusCode}`,
       502,
     );
@@ -47,17 +47,20 @@ export class PermissionDeniedError extends AppError {
   }
 }
 
-export function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (typeof error === 'string') return error;
-  try {
-    return JSON.stringify(error);
-  } catch {
-    return String(error);
-  }
+export function safeMessage(text: string): string {
+  return text
+    .replace(/(\b(?:authorization|(?:set-)?cookie)\s*:\s*)[^\r\n]+/gi, '$1[已隐藏]')
+    .replace(/https?:\/\/[^\s"'<>\u3000，。；]+/gi, '[URL]')
+    .replace(/\b(Bearer|Basic)\s+[^\s,;]+/gi, '$1 [已隐藏]')
+    .replace(/(["']?\b(?:authorization|cookie|set-cookie|[\w-]*token|jsessionid|uid|ticketid|x-sign|xk|jwt|coc3_ticket|serverchan_sendkey|bark_url|fee_session_cookie|session_template)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1[已隐藏]')
+    .replace(/(^|\D)1\d{6}(\d{4})(?!\d)/g, '$1*******$2');
 }
 
-export function errorStack(error: unknown): string {
-  if (error instanceof Error) return error.stack || error.message;
-  return errorMessage(error);
+export function errorMessage(error: unknown): string {
+  if (error instanceof Error) return safeMessage(error.message);
+  if (typeof error === 'string') return safeMessage(error);
+  if (error && typeof error === 'object' && 'message' in error && typeof error.message === 'string') {
+    return safeMessage(error.message);
+  }
+  return '未知错误';
 }

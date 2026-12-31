@@ -1,11 +1,15 @@
-import { HttpStatusError, NetworkError, errorMessage } from './errors';
+import { HttpStatusError, NetworkError, UsageError, errorMessage } from './errors';
 import type {
   HeadersMap,
   Runtime,
   TransportRequest,
   TransportResponse,
 } from './types';
-import { parseUrl, resolveUrl } from './url';
+import { assertSafeUrl } from './security';
+import { parseUrl, resolveUrl, type ParsedUrl } from './url';
+
+const HTTP_TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+const INVALID_HEADER_VALUE = /[\u0000-\u0008\u000a-\u001f\u007f]/;
 
 export function headerValues(headers: HeadersMap | undefined, name: string): string[] {
   if (!headers) return [];
@@ -32,10 +36,7 @@ export function setHeader(
   name: string,
   value: string,
 ): Record<string, string> {
-  const wanted = name.toLowerCase();
-  for (const key of Object.keys(headers)) {
-    if (key.toLowerCase() === wanted) delete headers[key];
-  }
+  deleteHeader(headers, name);
   headers[name] = value;
   return headers;
 }
@@ -82,8 +83,9 @@ function defaultCookiePath(pathname: string): string {
 }
 
 function domainMatches(host: string, cookie: CookieEntry): boolean {
-  if (cookie.hostOnly) return host === cookie.domain;
-  return host === cookie.domain || host.endsWith(`.${cookie.domain}`);
+  if (host === cookie.domain) return true;
+  if (cookie.hostOnly || host.includes(':') || /^[0-9.]+$/.test(host)) return false;
+  return host.endsWith(`.${cookie.domain}`);
 }
 
 function pathMatches(pathname: string, cookiePath: string): boolean {
@@ -93,9 +95,17 @@ function pathMatches(pathname: string, cookiePath: string): boolean {
 }
 
 export class CookieJar {
-  protected entries: CookieEntry[] = [];
+  private entries: CookieEntry[] = [];
 
-  storeFromResponse(url: string, headers: HeadersMap, nowMs = Date.now()): void {
+  constructor(private readonly nowMs: () => number = Date.now) {}
+
+  private removeMatching(cookie: CookieEntry): void {
+    this.entries = this.entries.filter((entry) =>
+      entry.name !== cookie.name || entry.domain !== cookie.domain || entry.path !== cookie.path,
+    );
+  }
+
+  storeFromResponse(url: string, headers: HeadersMap, nowMs = this.nowMs()): void {
     const parsed = parseUrl(url);
     const nowSeconds = nowMs / 1000;
     this.entries = this.entries.filter((entry) => entry.expires > nowSeconds);
@@ -108,13 +118,14 @@ export class CookieJar {
       if (equals <= 0) continue;
       const name = pair.slice(0, equals).trim();
       const value = pair.slice(equals + 1).trim();
+      if (!HTTP_TOKEN.test(name) || INVALID_HEADER_VALUE.test(value)) continue;
       const cookie: CookieEntry = {
         name,
         value,
         domain: parsed.hostname,
         hostOnly: true,
-        path: defaultCookiePath(parsed.pathname),
-        secure: parsed.scheme === 'https',
+        path: '',
+        secure: false,
         expires: Number.POSITIVE_INFINITY,
       };
       for (const rawAttribute of parts) {
@@ -126,11 +137,11 @@ export class CookieJar {
         if (key === 'domain' && attrValue) {
           cookie.domain = attrValue.toLowerCase().replace(/^\./, '');
           cookie.hostOnly = false;
-        } else if (key === 'path' && attrValue.startsWith('/')) {
-          cookie.path = attrValue;
+        } else if (key === 'path') {
+          cookie.path = attrValue.startsWith('/') ? attrValue : '';
         } else if (key === 'secure') {
           cookie.secure = true;
-        } else if (key === 'max-age') {
+        } else if (key === 'max-age' && /^-?\d+$/.test(attrValue)) {
           const seconds = Number(attrValue);
           if (Number.isFinite(seconds)) cookie.expires = nowSeconds + seconds;
         } else if (key === 'expires' && cookie.expires === Number.POSITIVE_INFINITY) {
@@ -138,65 +149,68 @@ export class CookieJar {
           if (Number.isFinite(timestamp)) cookie.expires = Math.floor(timestamp / 1000);
         }
       }
-      if (cookie.expires <= nowSeconds) {
-        this.entries = this.entries.filter(
-          (entry) =>
-            !(entry.name === cookie.name && entry.domain === cookie.domain && entry.path === cookie.path),
-        );
-        continue;
-      }
-      this.entries = this.entries.filter(
-        (entry) =>
-          !(entry.name === cookie.name && entry.domain === cookie.domain && entry.path === cookie.path),
-      );
-      this.entries.push(cookie);
+      // Validate scope before deletion as well as insertion. A foreign response
+      // must not invalidate another site's existing session.
+      if (!domainMatches(parsed.hostname, cookie)) continue;
+      if (!cookie.hostOnly && (!cookie.domain.includes('.') ||
+        /^(?:co|com|org|gov|net|edu|ac)\.[a-z]{2}$/.test(cookie.domain))) continue;
+      if (cookie.secure && parsed.scheme !== 'https') continue;
+      if (/^__secure-/i.test(name) && !cookie.secure) continue;
+      if (/^__host-/i.test(name) && (!cookie.secure || !cookie.hostOnly || cookie.path !== '/')) continue;
+      // __Host- requires an explicit Path=/, even if the default path is /.
+      if (!cookie.path) cookie.path = defaultCookiePath(parsed.pathname);
+      this.removeMatching(cookie);
+      if (cookie.expires > nowSeconds) this.entries.push(cookie);
     }
   }
 
-  headerFor(url: string, nowMs = Date.now()): string {
-    const parsed = parseUrl(url);
+  private matching(url?: string, nowMs = this.nowMs()): CookieEntry[] {
     const nowSeconds = nowMs / 1000;
+    this.entries = this.entries.filter((entry) => entry.expires > nowSeconds);
+    if (!url) return this.entries;
+    const parsed = parseUrl(url);
     return this.entries
       .filter(
         (entry) =>
-          entry.expires > nowSeconds &&
           domainMatches(parsed.hostname, entry) &&
-          pathMatches(parsed.pathname || '/', entry.path) &&
+          pathMatches(parsed.pathname, entry.path) &&
           (!entry.secure || parsed.scheme === 'https'),
       )
-      .sort((a, b) => b.path.length - a.path.length)
+      .sort((a, b) => b.path.length - a.path.length);
+  }
+
+  headerFor(url: string, nowMs = this.nowMs()): string {
+    return this.matching(url, nowMs)
       .map((entry) => `${entry.name}=${entry.value}`)
       .join('; ');
   }
 
-  get(name: string): string | undefined {
-    for (let i = this.entries.length - 1; i >= 0; i--) {
-      if (this.entries[i]?.name === name) return this.entries[i]?.value;
-    }
-    return undefined;
+  get(name: string, url?: string): string | undefined {
+    const candidates = this.matching(url);
+    if (url) return candidates.find((entry) => entry.name === name)?.value;
+    return candidates.slice().reverse().find((entry) => entry.name === name)?.value;
   }
 
-  names(): string[] {
-    return this.entries.map((entry) => entry.name);
+  names(url?: string): string[] {
+    return this.matching(url).map((entry) => entry.name);
   }
 
   set(name: string, value: string, domain: string, path = '/'): void {
-    this.entries = this.entries.filter(
-      (entry) => !(entry.name === name && entry.domain === domain && entry.path === path),
-    );
-    this.entries.push({
+    const cookie: CookieEntry = {
       name,
       value,
       domain: domain.toLowerCase().replace(/^\./, ''),
-      hostOnly: !domain.includes('.' ) || domain.startsWith('.') ? false : true,
+      hostOnly: !domain.startsWith('.'),
       path,
       secure: false,
       expires: Number.POSITIVE_INFINITY,
-    });
+    };
+    this.removeMatching(cookie);
+    this.entries.push(cookie);
   }
 
   snapshot(): CookieEntry[] {
-    return this.entries.map((entry) => ({ ...entry }));
+    return this.matching().map((entry) => ({ ...entry }));
   }
 }
 
@@ -215,46 +229,47 @@ export class HttpResponse {
     return firstHeader(this.headers, name);
   }
 
-  json<T = any>(): T {
+  json<T = unknown>(): T {
     try {
-      return JSON.parse(this.body) as T;
+      return JSON.parse(this.body.replace(/^\ufeff/, ''));
     } catch {
-      throw new Error(`响应非 JSON: ${this.body.slice(0, 120)}`);
+      throw new NetworkError(`响应非 JSON（HTTP ${this.statusCode}）`);
     }
   }
 
   raiseForStatus(): this {
-    if (this.statusCode >= 400) throw new HttpStatusError({
-      statusCode: this.statusCode,
-      headers: this.headers,
-      body: this.body,
-    });
+    if (this.statusCode >= 400) throw new HttpStatusError(this);
     return this;
   }
 }
 
-export interface RequestOptions {
+export type RequestOptions = {
   headers?: Record<string, string>;
-  json?: unknown;
-  body?: string;
   timeoutMs?: number;
   allowRedirects?: boolean;
+} & ({ json: unknown; body?: never } | { body?: string; json?: never });
+
+const SAFE_REDIRECT_HEADERS = new Set(['accept', 'accept-language', 'accept-encoding', 'user-agent']);
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 10;
+
+function httpsAuthority(url: ParsedUrl): string {
+  return url.host.toLowerCase().replace(/:0*443$/, '');
 }
 
 export class HttpClient {
-  readonly cookies = new CookieJar();
+  readonly cookies: CookieJar;
   readonly defaults: Record<string, string> = {};
-  private policy?: string;
+  private readonly policy?: string;
 
   constructor(
     protected readonly runtime: Runtime,
     options: { headers?: Record<string, string>; policy?: string } = {},
   ) {
-    if (options.headers) {
-      for (const key of Object.keys(options.headers)) {
-        this.defaults[key] = options.headers[key] as string;
-      }
+    for (const [name, value] of Object.entries(options.headers || {})) {
+      setHeader(this.defaults, name, value);
     }
+    this.cookies = new CookieJar(() => runtime.now() * 1000);
     this.policy = options.policy;
   }
 
@@ -268,42 +283,29 @@ export class HttpClient {
 
   async request(method: string, url: string, options: RequestOptions = {}): Promise<HttpResponse> {
     let currentMethod = method.toUpperCase();
-    let currentUrl = url;
+    let current = assertSafeUrl(url);
     let currentBody = options.json !== undefined ? JSON.stringify(options.json) : options.body;
-    const allowedRedirects = options.allowRedirects !== false;
-    const initialOrigin = parseUrl(url).origin;
-    const explicitCookie = this.findHeader(options.headers, 'cookie');
-    const explicitCookieOrigin = explicitCookie ? initialOrigin : '';
+    let jar = this.cookies;
+    const headers = { ...this.defaults };
+    for (const [name, value] of Object.entries(options.headers || {})) setHeader(headers, name, value);
+    if (options.json !== undefined && !hasHeader(headers, 'content-type')) {
+      setHeader(headers, 'Content-Type', 'application/json;charset=UTF-8');
+    }
 
-    for (let redirect = 0; redirect <= 10; redirect++) {
-      const headers: Record<string, string> = { ...this.defaults };
-      if (options.headers) {
-        for (const key of Object.keys(options.headers)) {
-          setHeader(headers, key, options.headers[key] as string);
+    for (let redirect = 0; ; redirect++) {
+      const currentUrl = current.origin + current.pathAndQuery;
+      const hopHeaders = { ...headers };
+      const cookie = jar.headerFor(currentUrl);
+      if (cookie && !hasHeader(hopHeaders, 'cookie')) setHeader(hopHeaders, 'Cookie', cookie);
+      for (const [name, value] of Object.entries(hopHeaders)) {
+        if (!HTTP_TOKEN.test(name) || INVALID_HEADER_VALUE.test(value)) {
+          throw new UsageError('HTTP 请求头格式不合法');
         }
-      }
-      if (parseUrl(currentUrl).origin !== initialOrigin) {
-        deleteHeader(headers, 'authorization');
-        deleteHeader(headers, 'proxy-authorization');
-      }
-      if (options.json !== undefined && !hasHeader(headers, 'content-type')) {
-        setHeader(headers, 'Content-Type', 'application/json;charset=UTF-8');
-      }
-      const automaticCookie = this.cookies.headerFor(currentUrl);
-      const sameOriginAsInitial =
-        explicitCookieOrigin && parseUrl(currentUrl).origin === explicitCookieOrigin;
-      if (explicitCookie && !sameOriginAsInitial) deleteHeader(headers, 'cookie');
-      if (explicitCookie && sameOriginAsInitial && automaticCookie) {
-        setHeader(headers, 'Cookie', `${explicitCookie}; ${automaticCookie}`);
-      } else if (explicitCookie && sameOriginAsInitial) {
-        setHeader(headers, 'Cookie', explicitCookie);
-      } else if (automaticCookie) {
-        setHeader(headers, 'Cookie', automaticCookie);
       }
       const transportRequest: TransportRequest = {
         url: currentUrl,
         method: currentMethod,
-        headers,
+        headers: hopHeaders,
         body: currentBody,
         timeoutMs: options.timeoutMs ?? 30000,
         followRedirects: false,
@@ -313,42 +315,44 @@ export class HttpClient {
       try {
         response = await this.runtime.transport.request(transportRequest);
       } catch (error) {
-        throw new NetworkError(errorMessage(error));
+        throw new NetworkError(errorMessage(error).slice(0, 160) || '网络请求失败');
+      }
+      if (!Number.isInteger(response.statusCode) || response.statusCode < 100 || response.statusCode > 599) {
+        throw new NetworkError('无效的 HTTP 响应状态');
       }
       const httpResponse = new HttpResponse(response);
-      this.cookies.storeFromResponse(currentUrl, response.headers, this.runtime.now() * 1000);
-      const location = httpResponse.header('location');
-      if (
-        allowedRedirects &&
-        location &&
-        [301, 302, 303, 307, 308].includes(httpResponse.statusCode)
-      ) {
-        if (redirect === 10) throw new NetworkError('重定向次数过多');
-        currentUrl = resolveUrl(currentUrl, location);
-        if (
-          [301, 302, 303].includes(httpResponse.statusCode) &&
-          currentMethod === 'POST'
-        ) {
-          currentMethod = 'GET';
-          currentBody = undefined;
-          if (options.headers) {
-            delete options.headers['Content-Type'];
-            delete options.headers['content-type'];
-          }
-        }
-        continue;
+      jar.storeFromResponse(currentUrl, httpResponse.headers);
+      const location = httpResponse.header('location').trim();
+      const status = httpResponse.statusCode;
+      if (options.allowRedirects === false || !location || !REDIRECT_STATUSES.has(status)) {
+        return httpResponse;
       }
-      return httpResponse;
+      if (redirect >= MAX_REDIRECTS) throw new NetworkError('重定向次数过多');
+      const next = assertSafeUrl(resolveUrl(currentUrl, location));
+      if (status !== 307 && status !== 308) {
+        if (currentMethod !== 'HEAD' && (status !== 301 || currentMethod === 'POST')) {
+          currentMethod = 'GET';
+        }
+        currentBody = undefined;
+        for (const name of ['content-type', 'content-length', 'content-encoding', 'transfer-encoding']) {
+          deleteHeader(headers, name);
+        }
+      }
+      if (httpsAuthority(current) !== httpsAuthority(next)) {
+        if (currentBody !== undefined || (currentMethod !== 'GET' && currentMethod !== 'HEAD')) {
+          throw new NetworkError('拒绝跨站转发带有正文或写操作的请求');
+        }
+        // Start a separate session for cross-site visits. A later redirect
+        // back to the original site must not restore stripped credentials.
+        jar = new CookieJar(() => this.runtime.now() * 1000);
+        for (const name of Object.keys(headers)) {
+          if (!SAFE_REDIRECT_HEADERS.has(name.toLowerCase())) delete headers[name];
+        }
+      }
+      // As in requests, explicit cookies apply only to the initial request.
+      // The next hop is populated from the updated jar, including deletions.
+      deleteHeader(headers, 'cookie');
+      current = next;
     }
-    throw new NetworkError('重定向次数过多');
-  }
-
-  private findHeader(headers: Record<string, string> | undefined, name: string): string {
-    if (!headers) return '';
-    const wanted = name.toLowerCase();
-    for (const key of Object.keys(headers)) {
-      if (key.toLowerCase() === wanted) return headers[key] || '';
-    }
-    return '';
   }
 }

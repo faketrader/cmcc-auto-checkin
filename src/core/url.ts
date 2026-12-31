@@ -15,65 +15,40 @@ export interface ParsedUrl {
 
 export function parseUrl(url: string): ParsedUrl {
   if (/[\u0000-\u0020\u007f]/.test(url)) {
-    throw new UsageError(`URL 含有非法空白或控制字符: ${url}`);
+    throw new UsageError('URL 含有非法空白或控制字符');
   }
   const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]+)([^?#]*)(\?[^#]*)?(#.*)?$/.exec(url);
-  if (!match) throw new UsageError(`URL 格式不合法: ${url}`);
+  if (!match) throw new UsageError('URL 格式不合法');
   const scheme = (match[1] || '').toLowerCase();
   const authority = match[2] || '';
-  // WHATWG URL（Node/浏览器）会把 authority 中的反斜杠和百分号编码当作
-  // 主机分隔符/转义并重新解释。这里直接拒绝这些歧义写法，确保白名单、
-  // 来源比较和真实连接使用同一个主机。
-  if (/[\\%]/.test(authority) || /[^\x21-\x7e]/.test(authority)) {
-    throw new UsageError(`URL 主机部分包含不支持的字符: ${url}`);
+  // Only accept a host and an optional port. Reject ambiguous authorities and
+  // embedded credentials before the native transport can reinterpret them.
+  const address = /^(?:\[([0-9a-f:.]+)\]|([a-z0-9._-]+))(?::(\d+))?$/i.exec(authority);
+  if (!address || (address[1] && (!address[1].includes(':') || address[1].endsWith('.')))) {
+    throw new UsageError('URL 主机部分包含不支持的字符');
   }
-  const at = authority.lastIndexOf('@');
-  const hostPort = at >= 0 ? authority.slice(at + 1) : authority;
-  let hostname = hostPort;
-  let port = '';
-  if (hostPort.startsWith('[')) {
-    const close = hostPort.indexOf(']');
-    if (close < 0) throw new UsageError(`URL 缺少 Host: ${url}`);
-    hostname = hostPort.slice(1, close);
-    if (hostPort[close + 1] === ':') port = hostPort.slice(close + 2);
-  } else {
-    const colon = hostPort.lastIndexOf(':');
-    if (colon >= 0 && hostPort.indexOf(':') === colon) {
-      hostname = hostPort.slice(0, colon);
-      port = hostPort.slice(colon + 1);
-    }
+  const hostname = (address[1] || address[2] || '').toLowerCase().replace(/\.$/, '');
+  if (!hostname || hostname.startsWith('.') || hostname.endsWith('.') || hostname.includes('..')) {
+    throw new UsageError('URL 主机名格式不合法');
   }
-  const normalizedHostname = hostname.toLowerCase().replace(/\.$/, '');
-  if (
-    !normalizedHostname ||
-    normalizedHostname.startsWith('.') ||
-    normalizedHostname.endsWith('.') ||
-    normalizedHostname.includes('..')
-  ) {
-    throw new UsageError(`URL 主机名格式不合法: ${url}`);
+  const port = address[3] || '';
+  if (port && (Number(port) < 1 || Number(port) > 65535)) {
+    throw new UsageError('URL 端口超出范围');
   }
-  if (
-    normalizedHostname.includes(':')
-      ? !/^[0-9a-fA-F:.]+$/.test(normalizedHostname)
-      : !/^[a-zA-Z0-9._-]+$/.test(normalizedHostname)
-  ) {
-    throw new UsageError(`URL 主机名包含不支持的字符: ${url}`);
-  }
-  const pathname = match[3] || '/';
+  const pathname = normalizePath(match[3] || '/');
   const search = match[4] || '';
   const hash = match[5] || '';
-  const host = hostPort;
   return {
     href: url,
     scheme,
-    hostname: normalizedHostname,
+    hostname,
     port,
-    host,
-    origin: `${scheme}://${host}`,
+    host: authority,
+    origin: `${scheme}://${authority}`,
     pathname,
     search,
     hash,
-    pathAndQuery: (pathname || '/') + search,
+    pathAndQuery: pathname + search,
   };
 }
 
@@ -131,30 +106,50 @@ export function decodeQueryComponent(value: string): string {
   }
 }
 
-export function resolveUrl(baseUrl: string, reference: string): string {
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(reference)) return reference;
-  const base = parseUrl(baseUrl);
-  if (reference.startsWith('//')) return `${base.scheme}:${reference}`;
-  if (reference.startsWith('/')) return `${base.origin}${reference}`;
-  if (reference.startsWith('?')) return `${base.origin}${base.pathname}${reference}`;
-  if (reference.startsWith('#')) return `${base.origin}${base.pathAndQuery}${reference}`;
-  if (!reference) return baseUrl;
-  const directory = base.pathname.slice(0, base.pathname.lastIndexOf('/') + 1) || '/';
-  const combined = `${directory}${reference}`;
-  const segments = combined.split('/');
+// A script fragment is not a form body. Preserve literal + signs in tokens.
+export function scriptVariables(fragment: string): Record<string, string> {
+  const variables: Record<string, string> = Object.create(null);
+  for (const pair of fragment.split('&')) {
+    const at = pair.indexOf('=');
+    if (at <= 0) continue;
+    const key = decodeURIComponent(pair.slice(0, at));
+    const value = decodeURIComponent(pair.slice(at + 1));
+    if (value) variables[key] = value;
+  }
+  return variables;
+}
+
+// Normalize only the path. Repeated slashes and complete URLs in a query can
+// be significant to the target server.
+function normalizePath(pathname: string): string {
+  if (pathname.includes('\\')) throw new UsageError('URL 路径含有反斜杠');
+  if (!/\.|%2e/i.test(pathname)) return pathname;
+  const segments = pathname.slice(1).split('/');
   const output: string[] = [];
-  for (const segment of segments) {
-    if (segment === '.' || segment === '') {
-      if (segment === '' && output.length === 0) output.push('');
-    } else if (segment === '..') {
-      if (output.length > 1) output.pop();
+  for (const [index, segment] of segments.entries()) {
+    const dot = segment.replace(/%2e/gi, '.');
+    if (dot === '.' || dot === '..') {
+      if (dot === '..') output.pop();
+      if (index === segments.length - 1) output.push('');
     } else {
       output.push(segment);
     }
   }
-  return `${base.origin}${output.join('/')}`;
+  return '/' + output.join('/');
 }
 
-export function encodeUrlPathData(text: string): string {
-  return encodeURIComponent(text);
+export function resolveUrl(baseUrl: string, reference: string): string {
+  const base = parseUrl(baseUrl);
+  let absolute: string;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(reference)) absolute = reference;
+  else if (reference.startsWith('//')) absolute = `${base.scheme}:${reference}`;
+  else if (reference.startsWith('/')) absolute = base.origin + reference;
+  else if (reference.startsWith('?')) absolute = base.origin + base.pathname + reference;
+  else if (reference.startsWith('#') || !reference) absolute = base.origin + base.pathAndQuery + reference;
+  else {
+    const directory = base.pathname.slice(0, base.pathname.lastIndexOf('/') + 1);
+    absolute = base.origin + directory + reference;
+  }
+  const target = parseUrl(absolute);
+  return target.origin + target.pathAndQuery + target.hash;
 }
