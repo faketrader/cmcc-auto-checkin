@@ -1,0 +1,172 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const bundle = fs.readFileSync(path.join(root, 'dist/quanx-backend.js'), 'utf8');
+const packageVersion =
+  process.env.APP_VERSION ||
+  (JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version as string);
+
+interface BundleResult {
+  status: string;
+  headers: Record<string, string>;
+  body: string;
+}
+
+async function runQxRequest(
+  request: Record<string, any>,
+  prefs: Map<string, string>,
+  fetchHandler: (request: any) => Promise<any>,
+): Promise<BundleResult> {
+  let resolveDone: (value: BundleResult) => void = () => undefined;
+  const completed = new Promise<BundleResult>((resolve) => {
+    resolveDone = resolve;
+  });
+  const logs: string[] = [];
+  const notifyCalls: any[] = [];
+  const qxPrefs = {
+    valueForKey: (key: string) => prefs.get(key),
+    setValueForKey: (value: string, key: string) => {
+      prefs.set(key, value);
+      return true;
+    },
+    removeValueForKey: (key: string) => prefs.delete(key),
+  };
+  const runner = new Function(
+    '$request',
+    '$task',
+    '$prefs',
+    '$notify',
+    '$done',
+    '$environment',
+    'console',
+    bundle,
+  );
+  runner(
+    request,
+    { fetch: fetchHandler },
+    qxPrefs,
+    (...args: any[]) => notifyCalls.push(args),
+    (result: BundleResult) => resolveDone(result),
+    { executor: 'http-backend', version: 'test', sourcePath: 'dist/quanx-backend.js' },
+    { log: (...args: any[]) => logs.push(args.join(' ')) },
+  );
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      completed,
+      new Promise<BundleResult>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('Quantumult X bundle did not call $done')),
+          5000,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+test('built Quantumult X bundle serves /version and /health through official globals', async () => {
+  assert.equal(bundle.includes('node:fs'), false);
+  assert.equal(bundle.includes('process.exitCode'), false);
+  const prefs = new Map<string, string>();
+  const version = await runQxRequest(
+    {
+      method: 'GET',
+      url: 'http://127.0.0.1:9999/checkin/v1/version',
+      path: '/checkin/v1/version',
+      headers: { Host: '127.0.0.1:9999' },
+    },
+    prefs,
+    async () => {
+      throw new Error('no network expected');
+    },
+  );
+  assert.equal(version.status, 'HTTP/1.1 200 OK');
+  assert.equal(version.headers['Content-Type'], 'application/json; charset=utf-8');
+  assert.equal(version.headers['X-Checkin-Version'], packageVersion);
+  const body = JSON.parse(version.body);
+  assert.equal(body.ok, true);
+  assert.equal(body.version, packageVersion);
+  assert.equal(body.protocol, 'quantumult-x-http-backend');
+});
+
+test('built bundle stores config in $prefs and executes embedded self-test', async () => {
+  const prefs = new Map<string, string>();
+  const saved = await runQxRequest(
+    {
+      method: 'POST',
+      url: 'http://127.0.0.1:9999/checkin/v1/config',
+      path: '/checkin/v1/config',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        account: 'qx-test',
+        phone: '15100000000',
+        app_token: ['qx', 'token'].join('-'),
+      }),
+    },
+    prefs,
+    async () => {
+      throw new Error('no network expected');
+    },
+  );
+  assert.equal(JSON.parse(saved.body).ok, true);
+  assert.ok(
+    Array.from(prefs.keys()).some((key) => key.endsWith('config:qx-test')),
+  );
+
+  const tested = await runQxRequest(
+    {
+      method: 'POST',
+      url: 'http://127.0.0.1:9999/checkin/v1/run/self-test',
+      path: '/checkin/v1/run/self-test',
+      headers: {},
+    },
+    prefs,
+    async () => {
+      throw new Error('no network expected');
+    },
+  );
+  assert.equal(tested.status, 'HTTP/1.1 200 OK');
+  const payload = JSON.parse(tested.body);
+  assert.equal(payload.ok, true);
+  assert.match(payload.summary, /self-test OK/);
+});
+
+test('built bundle accepts nested config and namespaces $prefs keys', async () => {
+  const prefs = new Map<string, string>();
+  let observed: any;
+  const response = await runQxRequest(
+    {
+      method: 'POST',
+      url: 'http://127.0.0.1:9999/checkin/v1/config',
+      path: '/checkin/v1/config',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ account: 'network', config: {
+        phone: '15100000000',
+        app_token: 'token',
+        network_policy: 'direct',
+        bark_url: 'https://bark.example.test/push',
+        serverchan_sendkey: 'testkey123',
+      } }),
+    },
+    prefs,
+    async (request: any) => {
+      observed = request;
+      return {
+        statusCode: 200,
+        headers: { 'content-type': ['application/json'] },
+        body: '{"ok":true}',
+      };
+    },
+  );
+  assert.equal(JSON.parse(response.body).ok, true);
+  assert.equal(observed, undefined);
+  assert.ok(
+    Array.from(prefs.keys()).some((key) => key.endsWith('config:network')),
+  );
+});

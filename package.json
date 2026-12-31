@@ -1,0 +1,27 @@
+{
+  "name": "cmcc-auto-checkin",
+  "version": "1.20261231.1",
+  "private": true,
+  "type": "module",
+  "description": "中国移动自动签到与活动自动化，Quantumult X HTTP Backend 与 TypeScript 实现",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node scripts/build.mjs && tsx --test tests/*.test.ts",
+    "verify": "npm run typecheck && npm test",
+    "start": "node dist/cli.js"
+  },
+  "dependencies": {
+    "@noble/ciphers": "1.3.0",
+    "@noble/hashes": "1.8.0"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "esbuild": "0.28.2",
+    "tsx": "4.23.18",
+    "typescript": "7.1.2"
+  }
+}

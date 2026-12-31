@@ -1,0 +1,104 @@
+name: release
+
+on:
+  push:
+    branches:
+      - feat/quanx-backend-ts
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-quanx-backend
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund
+      - name: 计算版本
+        id: version
+        run: |
+          git fetch --tags --force
+          version="$(node scripts/version.mjs --next)"
+          node -e '
+            const v = process.argv[1];
+            if (!/^[1-9]\d*\.\d{8}\.[1-9]\d*$/.test(v)) process.exit(1);
+            console.log(v);
+          ' "$version"
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+      - name: 类型检查、构建与测试
+        env:
+          APP_VERSION: ${{ steps.version.outputs.value }}
+        run: npm run verify
+      - name: 保存构建产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: quanx-backend-${{ steps.version.outputs.value }}
+          path: |
+            dist/quanx-backend.js
+            dist/flow-widget.js
+            dist/cli.js
+          if-no-files-found: error
+          retention-days: 30
+      - name: 创建版本标签与发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; then
+            echo "::error::版本标签已存在：$VERSION"
+            exit 1
+          fi
+          cat > /tmp/release-notes.md <<EOF
+          ## ${VERSION}
+
+          Quantumult X HTTP Backend 固定链接：
+
+          https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/quanx-backend.js
+
+          Scriptable 流量组件固定链接：
+
+          https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/flow-widget.js
+
+          当前提交：${GITHUB_SHA}
+
+          [http_backend]
+          https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/quanx-backend.js, tag=中国移动自动签到, path=^/checkin/v1/, enabled=true
+
+          版本格式：major.yyyyMMdd.N。
+          EOF
+          gh release create "$VERSION" \
+            dist/quanx-backend.js \
+            dist/flow-widget.js \
+            dist/cli.js \
+            --target "$GITHUB_SHA" \
+            --title "$VERSION" \
+            --notes-file /tmp/release-notes.md \
+            --latest
+      - name: 验证固定链接
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/quanx-backend.js"
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if curl -fsSL --max-time 30 "$url" | grep -q "China Mobile Auto Checkin ${VERSION}"; then
+              echo "固定链接已生效：$url"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "::error::固定链接尚未返回 ${VERSION}"
+          exit 1

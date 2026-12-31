@@ -1,7 +1,7 @@
 # 辽宁移动活动
 
-本文件归档辽宁移动专属活动的玩法说明与脚本用法。脚本与凭证均在
-`liaoning/` 目录，**仅限辽宁移动实名号码**，其他号码运行会被活动地域
+本文件归档辽宁移动专属活动的玩法说明与脚本用法。实现位于
+`src/services/liaoning.ts`，**仅限辽宁移动实名号码**，其他号码运行会被活动地域
 校验拦截（脚本会友好提示）。
 
 ## 充值先领券
@@ -14,7 +14,7 @@
 | 限制 | 仅辽宁移动实名个人客户（行业卡/物联网卡/CPE/副号不支持） |
 | 到账 | 中奖即存入 App「我的卡券」：当日券到账即可用、次日券次日起可用（有效期 5 天），非当月券生效月 1~5 日可用，逾期不补 |
 
-### 配置与脚本用法
+### 活动用法
 
 1. 凭证配置文件为根目录 `config3.json`（含辽宁号码的 phone / province_code /
    city_code / jwt / app_token 字段，抓包获取方式见主 README「获取凭证」；
@@ -24,9 +24,12 @@
    会提示地域不符，辽宁号码请用 `--config config3.json` 指定）：
 
    ```bash
-   python3 liaoning/liaoning.py --config config3.json
-   python3 liaoning/liaoning.py --config config3.json --dry-run
+   node dist/cli.js liaoning --config config3.json
+   node dist/cli.js liaoning --config config3.json --dry-run
    ```
+
+   Quantumult X Backend 使用 `POST /checkin/v1/liaoning`，请求体传
+   `{"dry_run":true}` 可只建立会话并查看状态。多个账号可用 `account` 字段指定配置。
 
 每次运行结果通过 Bark 推送（`config3.json` 里配置 `bark_url` 即可）。
 

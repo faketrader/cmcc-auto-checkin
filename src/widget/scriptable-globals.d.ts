@@ -1,0 +1,13 @@
+declare const args: { widgetParameter?: string };
+declare const config: { widgetFamily?: string };
+declare const FileManager: any;
+declare const Device: any;
+declare const Color: any;
+declare const Font: any;
+declare const ListWidget: any;
+declare const Size: any;
+declare const Point: any;
+declare const Rect: any;
+declare const DrawContext: any;
+declare const Path: any;
+declare const Script: any;

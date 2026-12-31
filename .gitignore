@@ -1,8 +1,6 @@
 # 抓包记录（含手机号/票据等敏感信息，永久不入库）
 *.txt
 *.har
-# 依赖清单需要入库
-!requirements.txt
 
 # Mimosa 扫描工具本地状态
 .mimosa/
@@ -11,17 +9,16 @@
 config.json
 config2.json
 config3.json
-.venv/
+.cmcc_backend_state.json
+node_modules/
+dist/
+npm-debug.log*
 .cmcc_jwt_cache*.json
 .cmcc_seed_state*.json
 conf.json
 sign.log
 *.log
 logs/
-
-# Python
-__pycache__/
-*.pyc
 
 # macOS
 .DS_Store

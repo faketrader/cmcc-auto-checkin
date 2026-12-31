@@ -8,7 +8,14 @@
   "app_version_code": "12.5.2",
   "activity_id": "1021122301",
   "channel_id": "P00000109876",
+  "session_template": {},
+  "coc3_channel": "P00000011939",
+  "coc3_wtac": "P00000008211_",
+  "jwt": "",
   "fee_session_cookie": "",
+  "fee_prov_code": "731",
   "serverchan_sendkey": "",
-  "bark_url": ""
+  "bark_url": "",
+  "network_policy": "",
+  "quanx_notify": false
 }
