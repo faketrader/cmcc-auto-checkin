@@ -1,3 +1,4 @@
+import { isRecord, type JsonObject } from './types';
 import { cbc } from '@noble/ciphers/aes.js';
 import { md5 } from '@noble/hashes/legacy.js';
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -122,26 +123,64 @@ export function base64EncodeBytes(bytes: Uint8Array): string {
 
 export function base64DecodeBytes(text: string): Uint8Array {
   const clean = text.replace(/\s+/g, '');
-  if (!clean) return new Uint8Array(0);
-  if (clean.length % 4 === 1 || /[^A-Za-z0-9+/=]/.test(clean)) {
+  const payload = clean.replace(/={1,2}$/, '');
+  if (payload.length % 4 === 1 || /[^A-Za-z0-9+/]/.test(payload) ||
+      (payload.length !== clean.length && clean.length % 4 !== 0)) {
     throw new Error('Base64 内容不合法');
   }
-  const output: number[] = [];
-  for (let i = 0; i < clean.length; i += 4) {
-    const chars = [clean[i] || '', clean[i + 1] || '', clean[i + 2] || '', clean[i + 3] || ''];
-    if (chars[3] !== '=' && clean[i + 3] === undefined) chars[3] = '=';
-    const values = chars.map((char) => (char === '=' ? 0 : BASE64_ALPHABET.indexOf(char)));
-    if (values.some((value) => value < 0)) throw new Error('Base64 内容不合法');
-    const triple =
-      ((values[0] || 0) << 18) |
-      ((values[1] || 0) << 12) |
-      ((values[2] || 0) << 6) |
-      (values[3] || 0);
-    output.push((triple >> 16) & 255);
-    if (chars[2] !== '=') output.push((triple >> 8) & 255);
-    if (chars[3] !== '=') output.push(triple & 255);
+  const bytes = new Uint8Array(Math.floor(payload.length * 6 / 8));
+  let bits = 0;
+  let available = 0;
+  let index = 0;
+  for (const ch of payload) {
+    bits = (bits << 6) | BASE64_ALPHABET.indexOf(ch);
+    available += 6;
+    if (available >= 8) {
+      available -= 8;
+      bytes[index++] = (bits >> available) & 255;
+    }
   }
-  return Uint8Array.from(output);
+  return bytes;
+}
+
+// A capture may wrap the original Base64 response in another Base64 layer.
+// Keep the accepted formats bounded and never put a response body in an error.
+export function decodeEncryptedJson(
+  raw: string | Uint8Array,
+  key: Uint8Array,
+  iv: Uint8Array,
+): JsonObject | null {
+  let text = typeof raw === 'string' ? raw.trim() : decodeUtf8(raw, true).trim();
+  for (let round = 0; round < 2 && text; round++) {
+    let bytes: Uint8Array;
+    try {
+      bytes = base64DecodeBytes(text);
+    } catch {
+      return null;
+    }
+    const candidates = [bytes];
+    try {
+      const inner = decodeUtf8(bytes);
+      if (/^[A-Za-z0-9+/=\s]+$/.test(inner)) candidates.push(base64DecodeBytes(inner));
+    } catch {
+      // Ordinary binary ciphertext is not UTF-8.
+    }
+    text = '';
+    for (const candidate of candidates) {
+      try {
+        const plain = decodeUtf8(aesCbcDecrypt(key, iv, candidate)).trim();
+        if (plain.startsWith('{')) {
+          const result: unknown = JSON.parse(plain);
+          if (isRecord(result)) return result;
+        } else {
+          text = plain;
+        }
+      } catch {
+        // Try only the supported wrappers above.
+      }
+    }
+  }
+  return null;
 }
 
 export function base64Encode(text: string): string {
@@ -180,21 +219,13 @@ export function randomInt(minInclusive: number, maxInclusive: number): number {
   return Math.floor(fraction * span) + minInclusive;
 }
 
-export function randomUniform(min: number, max: number): number {
-  return min + Math.random() * (max - min);
-}
-
 export function uuidV4(): string {
   const bytes = new Uint8Array(16);
-  let filled = false;
   if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
     crypto.getRandomValues(bytes);
-    filled = true;
-  }
-  const seed = `${Date.now()}-${Math.random()}-${Math.random()}`;
-  const fallback = encodeUtf8(seed);
-  for (let i = 0; i < 16; i++) {
-    if (!filled) bytes[i] = (fallback[i % fallback.length] || 0) ^ randomInt(0, 255);
+  } else {
+    // QX has no Web Crypto on some builds. Used only for a non-secret request identifier.
+    for (let i = 0; i < bytes.length; i++) bytes[i] = randomInt(0, 255);
   }
   bytes[6] = ((bytes[6] || 0) & 0x0f) | 0x40;
   bytes[8] = ((bytes[8] || 0) & 0x3f) | 0x80;

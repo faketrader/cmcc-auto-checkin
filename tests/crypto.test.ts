@@ -133,3 +133,12 @@ test('UTF-8, Base64, MD5, SHA-256 and UUID helpers are deterministic', () => {
   assert.equal(base64Encode(''), '');
   assert.equal(base64Decode(''), '');
 });
+
+test('Base64 decoding accepts partial unpadded groups but rejects misplaced padding', () => {
+  for (const [encoded, expected] of [['Zg', 'f'], ['Zg==', 'f'], ['Zm8', 'fo'], ['Zm9vZg', 'foof']] as const) {
+    assert.equal(base64Decode(encoded), expected);
+  }
+  for (const invalid of ['Z', 'Zg=', 'AA=AA', '====', 'x===', 'A=BC']) {
+    assert.throws(() => base64DecodeBytes(invalid), /Base64/);
+  }
+});
