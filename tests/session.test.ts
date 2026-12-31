@@ -13,10 +13,13 @@ import {
   SessionService,
   SESSION_UA,
 } from '../src/services/session';
+import { CheckinConfig } from '../src/core/config';
 import { Logger } from '../src/core/logger';
-import { StateRepository } from '../src/core/state';
+import { MemoryStore, StateRepository } from '../src/core/state';
 import type { JsonObject } from '../src/core/types';
 import { createTestContext, header, MockRuntime, response } from './helpers';
+import { appTokenLogin, JwtCache } from '../src/services/cmcc';
+import { HttpClient } from '../src/core/http';
 
 function encryptedResponse(payload: object): string {
   return base64EncodeBytes(
@@ -168,4 +171,58 @@ test('decrypting malformed response fails without leaking plaintext', () => {
   );
   assert.equal(service.lastErrorHint(), '');
   assert.equal(service.describe({}), '有效期未知（尚未续期过）');
+});
+
+test('optional cache writes are best-effort after a successful login', async () => {
+  const template = { tel: '15100000000', xk: 'abcdef', st: 2 };
+  const runtime = new MockRuntime(
+    () =>
+      response(
+        200,
+        encryptedResponse({ retCode: '000000', rspBody: { validityTerm: 1800000000000 } }),
+        { 'set-cookie': ['JSESSIONID=fresh-session; Path=/; Secure', 'UID=user; Path=/'] },
+      ),
+  );
+  const originalSet = runtime.store.set.bind(runtime.store);
+  runtime.store.set = (key: string, value: string) => {
+    if (key.startsWith('mint:')) throw new Error('disk full');
+    originalSet(key, value);
+  };
+  const { ctx } = createTestContext(runtime);
+  const cookie = await ctx.session.mintCookie({
+    url: `https://client.app.coc.10086.cn${REFRESH_PATH}`,
+    cookie: '',
+    template,
+    xk: template.xk,
+    phone: template.tel,
+  });
+  assert.match(String(cookie), /JSESSIONID=fresh-session/);
+  assert.ok(runtime.logs.some((line) => line.includes('现签状态写入失败')));
+
+  const jwtStore = new MemoryStore();
+  const originalJwtSet = jwtStore.set.bind(jwtStore);
+  jwtStore.set = (key: string, value: string) => {
+    if (key.startsWith('jwt:')) throw new Error('disk full');
+    originalJwtSet(key, value);
+  };
+  const cacheRuntime = new MockRuntime(() => response(200, {}));
+  const cache = new JwtCache(
+    cacheRuntime,
+    new Logger(cacheRuntime, 'jwt-test'),
+    new StateRepository(jwtStore),
+  );
+  const cfg = new CheckinConfig({ phone: template.tel, app_token: 'token' });
+  assert.doesNotThrow(() => cache.save(cfg, 'new-jwt'));
+  assert.ok(cacheRuntime.logs.some((line) => line.includes('JWT 缓存写入失败')));
+});
+
+test('appTokenLogin propagates transport failures instead of returning an empty response', async () => {
+  const runtime = new MockRuntime(() => {
+    throw new Error('network unavailable');
+  });
+  const client = new HttpClient(runtime);
+  await assert.rejects(
+    () => appTokenLogin(client, 'https://wx.10086.cn/qwhdsso/appTokenLogin', {}, 'token'),
+    /network unavailable/,
+  );
 });

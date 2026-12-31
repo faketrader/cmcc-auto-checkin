@@ -271,8 +271,9 @@ export class HttpClient {
     let currentUrl = url;
     let currentBody = options.json !== undefined ? JSON.stringify(options.json) : options.body;
     const allowedRedirects = options.allowRedirects !== false;
+    const initialOrigin = parseUrl(url).origin;
     const explicitCookie = this.findHeader(options.headers, 'cookie');
-    const explicitCookieOrigin = explicitCookie ? parseUrl(url).origin : '';
+    const explicitCookieOrigin = explicitCookie ? initialOrigin : '';
 
     for (let redirect = 0; redirect <= 10; redirect++) {
       const headers: Record<string, string> = { ...this.defaults };
@@ -280,6 +281,10 @@ export class HttpClient {
         for (const key of Object.keys(options.headers)) {
           setHeader(headers, key, options.headers[key] as string);
         }
+      }
+      if (parseUrl(currentUrl).origin !== initialOrigin) {
+        deleteHeader(headers, 'authorization');
+        deleteHeader(headers, 'proxy-authorization');
       }
       if (options.json !== undefined && !hasHeader(headers, 'content-type')) {
         setHeader(headers, 'Content-Type', 'application/json;charset=UTF-8');

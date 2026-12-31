@@ -39,7 +39,7 @@ export class MockRuntime implements Runtime {
       autoAdvanceSleep?: boolean;
     } = {},
   ) {
-    this.version = options.version || '0.20261231.1';
+    this.version = options.version || '0.20261231.2';
     this.store = options.store || new MemoryStore();
     this.currentNow = options.now ?? 1798694400;
     this.autoAdvanceSleep = Boolean(options.autoAdvanceSleep);

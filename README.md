@@ -96,7 +96,7 @@ https://github.com/faketrader/cmcc-auto-checkin/releases/latest/download/flow-wi
 
 组件会优先请求 `http://127.0.0.1:9999/checkin/v1/flow?tail=<尾号>`，成功后写入 Scriptable 本地缓存。Backend 不可用时，组件依次读取 iCloud 中最新的轮转快照、固定文件名快照和本地缓存。小号、中号、大号布局、深色模式、流量环、套餐顺序、副标题和最近失效或用完提示均按原组件保留。
 
-组件参数默认填手机尾号，例如 `9819`。需要指定其他 Backend 地址时填写 `9819@http://127.0.0.1:9999/checkin/v1/flow`。`GET /flow?tail=9819` 返回原始快照，`GET /flow?tail=9819&envelope=1` 额外返回快照时间索引。
+组件参数默认填手机尾号，例如 `9819`。需要指定其他 Backend 地址时填写 `9819@http://127.0.0.1:9999/checkin/v1/flow`；启用访问令牌时在地址后追加 `#token=<令牌>`，例如 `9819@http://127.0.0.1:9999/checkin/v1/flow#token=随机长字符串`，组件会通过 `X-Backend-Token` 请求头发送，令牌不进入请求 URL。`GET /flow?tail=9819` 返回原始快照，`GET /flow?tail=9819&envelope=1` 额外返回快照时间索引。
 
 ## 本地构建
 
@@ -125,10 +125,10 @@ Node CLI 保留原脚本的参数和磁盘状态文件。原 `cmcc_*.py` 命令�
 
 `.github/workflows/release.yml` 在每次推送到默认分支时计算 `major.yyyyMMdd.N`，日期使用 UTC，`N` 从当天已有标签的最大值递增。工作流先执行类型检查、构建与测试，再上传 Actions 产物并创建同名 Release 标签。
 
-当前版本为 `0.20261231.1`。固定链接始终下载最新版本，历史版本可使用：
+当前版本为 `0.20261231.2`。固定链接始终下载最新版本，历史版本可使用：
 
 ```text
-https://github.com/faketrader/cmcc-auto-checkin/releases/download/0.20261231.1/quanx-backend.js
+https://github.com/faketrader/cmcc-auto-checkin/releases/download/0.20261231.2/quanx-backend.js
 ```
 
 Release 资产还包括同版本的 `flow-widget.js` 与 `cli.js`。`version.json` 保存主版本号，后续切换大版本时修改该文件。

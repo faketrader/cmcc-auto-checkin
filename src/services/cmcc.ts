@@ -62,12 +62,16 @@ export class JwtCache {
     const old = this.store.jwt(tail);
     let firstSeen = this.runtime.now();
     if (old && old.phone === cfg.phone && old.first_seen) firstSeen = Number(old.first_seen);
-    this.store.saveJwt(tail, {
-      jwt: jwtValue,
-      phone: cfg.phone,
-      first_seen: firstSeen,
-      saved_at: this.runtime.now(),
-    });
+    try {
+      this.store.saveJwt(tail, {
+        jwt: jwtValue,
+        phone: cfg.phone,
+        first_seen: firstSeen,
+        saved_at: this.runtime.now(),
+      });
+    } catch (error) {
+      this.logger.warn(`JWT 缓存写入失败（不影响本次登录）: ${errorMessage(error)}`);
+    }
   }
 
   seed(cfg: CheckinConfig): void {
@@ -88,16 +92,12 @@ export async function appTokenLogin(
   baseBody: JsonObject,
   token: string,
 ): Promise<JsonObject> {
+  const response = await client.post(loginUrl, {
+    json: { ...baseBody, jwtToken: null, token },
+    timeoutMs: 30000,
+  });
   try {
-    const response = await client.post(loginUrl, {
-      json: { ...baseBody, jwtToken: null, token },
-      timeoutMs: 30000,
-    });
-    try {
-      return response.json<JsonObject>();
-    } catch {
-      return {};
-    }
+    return response.json<JsonObject>();
   } catch {
     return {};
   }

@@ -14,10 +14,19 @@ export interface ParsedUrl {
 }
 
 export function parseUrl(url: string): ParsedUrl {
+  if (/[\u0000-\u0020\u007f]/.test(url)) {
+    throw new UsageError(`URL 含有非法空白或控制字符: ${url}`);
+  }
   const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]+)([^?#]*)(\?[^#]*)?(#.*)?$/.exec(url);
   if (!match) throw new UsageError(`URL 格式不合法: ${url}`);
   const scheme = (match[1] || '').toLowerCase();
   const authority = match[2] || '';
+  // WHATWG URL（Node/浏览器）会把 authority 中的反斜杠和百分号编码当作
+  // 主机分隔符/转义并重新解释。这里直接拒绝这些歧义写法，确保白名单、
+  // 来源比较和真实连接使用同一个主机。
+  if (/[\\%]/.test(authority) || /[^\x21-\x7e]/.test(authority)) {
+    throw new UsageError(`URL 主机部分包含不支持的字符: ${url}`);
+  }
   const at = authority.lastIndexOf('@');
   const hostPort = at >= 0 ? authority.slice(at + 1) : authority;
   let hostname = hostPort;
@@ -34,6 +43,22 @@ export function parseUrl(url: string): ParsedUrl {
       port = hostPort.slice(colon + 1);
     }
   }
+  const normalizedHostname = hostname.toLowerCase().replace(/\.$/, '');
+  if (
+    !normalizedHostname ||
+    normalizedHostname.startsWith('.') ||
+    normalizedHostname.endsWith('.') ||
+    normalizedHostname.includes('..')
+  ) {
+    throw new UsageError(`URL 主机名格式不合法: ${url}`);
+  }
+  if (
+    normalizedHostname.includes(':')
+      ? !/^[0-9a-fA-F:.]+$/.test(normalizedHostname)
+      : !/^[a-zA-Z0-9._-]+$/.test(normalizedHostname)
+  ) {
+    throw new UsageError(`URL 主机名包含不支持的字符: ${url}`);
+  }
   const pathname = match[3] || '/';
   const search = match[4] || '';
   const hash = match[5] || '';
@@ -41,7 +66,7 @@ export function parseUrl(url: string): ParsedUrl {
   return {
     href: url,
     scheme,
-    hostname: hostname.toLowerCase().replace(/\.$/, ''),
+    hostname: normalizedHostname,
     port,
     host,
     origin: `${scheme}://${host}`,

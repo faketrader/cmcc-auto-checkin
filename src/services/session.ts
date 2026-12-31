@@ -295,7 +295,11 @@ export class SessionService {
   saveMint(phone: string, fields: JsonObject): JsonObject {
     const tail = phoneTail4(phone);
     const state = { ...this.store.mint(tail), ...fields };
-    this.store.saveMint(tail, state);
+    try {
+      this.store.saveMint(tail, state);
+    } catch (error) {
+      this.logger.warn(`现签状态写入失败（继续使用当前会话）: ${errorMessage(error)}`);
+    }
     return state;
   }
 

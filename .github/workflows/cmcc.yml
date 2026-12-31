@@ -30,11 +30,12 @@ defaults:
     shell: bash
 
 env:
-  # 这里只传业务需要的项。未配置的 Secret 会得到空串，新版配置层按未设置处理。
+  # 这里只传业务需要的项。未配置可选 Secret 会得到空串，省份/城市需显式回落到默认值；
+  # 工作流不依赖 config.json，凭证全部来自 Secrets。
   CMCC_APP_TOKEN: ${{ secrets.CMCC_APP_TOKEN }}
   CMCC_PHONE: ${{ secrets.CMCC_PHONE }}
-  CMCC_PROVINCE_CODE: ${{ secrets.CMCC_PROVINCE_CODE }}
-  CMCC_CITY_CODE: ${{ secrets.CMCC_CITY_CODE }}
+  CMCC_PROVINCE_CODE: ${{ secrets.CMCC_PROVINCE_CODE || '731' }}
+  CMCC_CITY_CODE: ${{ secrets.CMCC_CITY_CODE || '0731' }}
   CMCC_BARK_URL: ${{ secrets.CMCC_BARK_URL }}
   # autoLogin 明文模板（JSON）。app_token 的会话闲置会被回收，脚本用它现签新会话
   # 自动恢复，无需人工重抓。取值：`node dist/cli.js session --print-template`

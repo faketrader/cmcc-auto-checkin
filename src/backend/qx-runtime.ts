@@ -69,6 +69,32 @@ class QxTransport implements Transport {
   }
 }
 
+function environmentVariables(environment: QxEnvironment): Record<string, string> {
+  const variables: Record<string, string> = {};
+  const sourcePath = String(environment.sourcePath || '');
+  const hashAt = sourcePath.indexOf('#');
+  if (hashAt >= 0) {
+    for (const pair of sourcePath.slice(hashAt + 1).split('&')) {
+      const equals = pair.indexOf('=');
+      if (equals <= 0) continue;
+      const decode = (value: string): string => {
+        try {
+          return decodeURIComponent(value);
+        } catch {
+          return value;
+        }
+      };
+      variables[decode(pair.slice(0, equals))] = decode(pair.slice(equals + 1));
+    }
+  }
+  if (environment.variables && typeof environment.variables === 'object') {
+    for (const key of Object.keys(environment.variables)) {
+      variables[key] = String(environment.variables[key]);
+    }
+  }
+  return variables;
+}
+
 export function createQxRuntime(): Runtime {
   const environment =
     typeof $environment !== 'undefined' && $environment ? $environment : {};
@@ -81,12 +107,7 @@ export function createQxRuntime(): Runtime {
       executor: environment.executor,
       version: environment.version,
       sourcePath: environment.sourcePath,
-      variables:
-        typeof $environment !== 'undefined' &&
-        $environment.variables &&
-        typeof $environment.variables === 'object'
-          ? $environment.variables
-          : {},
+      variables: environmentVariables(environment),
     },
     sleep(ms: number): Promise<void> {
       return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));

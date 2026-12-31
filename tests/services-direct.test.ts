@@ -6,10 +6,12 @@ import {
   encodeUtf8,
 } from '../src/core/crypto';
 import { CheckinConfig } from '../src/core/config';
+import { HttpClient } from '../src/core/http';
 import { parseQuery, parseUrl } from '../src/core/url';
 import fixture from '../fixtures/flow_sample.json';
 import {
   ExtraService,
+  runLottery,
   runMarkTasks,
 } from '../src/services/extra';
 import { exchangeSession } from '../src/services/cmcc';
@@ -358,4 +360,56 @@ test('extra games dry-run covers all three activity definitions', async () => {
     true,
     JSON.stringify(lines),
   );
+});
+
+test('empty lottery results count as a miss and stop_on_miss halts immediately', async () => {
+  let draws = 0;
+  const runtime = new MockRuntime((request) => {
+    if (request.url.endsWith('/diyLottery/period/remain/comp')) {
+      return response(200, {
+        code: 'SUCCESS',
+        data: { remainGameVal: 30, remain: 3 },
+      });
+    }
+    if (request.url.endsWith('/diyLottery/lotterySafely/comp')) {
+      draws++;
+      return response(200, { code: 'SUCCESS', data: [{}] });
+    }
+    throw new Error(`unexpected ${request.method} ${request.url}`);
+  }, { now: NOW, autoAdvanceSleep: true });
+  const { ctx } = createTestContext(runtime);
+  const client = new HttpClient(runtime);
+  const summary = await runLottery(
+    ctx,
+    client,
+    'https://wx.10086.cn/referer',
+    {
+      component: 'comp',
+      wallet_key: 'remainGameVal',
+      cost: 10,
+      count_key: 'remain',
+      label: '游戏币',
+      stop_on_miss: true,
+    },
+    false,
+  );
+  assert.equal(draws, 1);
+  assert.match(summary, /已抽 1 次/);
+  assert.match(summary, /未中奖\(即停\)/);
+});
+
+test('flow run records failure state and failed snapshot when profile is missing', async () => {
+  const runtime = new MockRuntime(() => {
+    throw new Error('must not access network without a profile');
+  }, { now: NOW });
+  const { ctx } = createTestContext(runtime);
+  const cfg = new CheckinConfig({ phone: '15100000000', app_token: 'app-token' });
+  const result = await new FlowService(ctx).run(cfg);
+  assert.equal(result.rc, 1);
+  assert.match(result.summary, /profile/);
+  assert.equal(JSON.parse(runtime.store.get('flow-state:0000') || '{}').fail, 1);
+  const latest = JSON.parse(runtime.store.get('flow-latest:0000') || '{}');
+  assert.equal(latest.ok, false);
+  assert.match(String(latest.error), /profile/);
+  assert.equal(runtime.transport.calls.length, 0);
 });

@@ -51,9 +51,17 @@ async function runWidget(
     freshRaw?: string;
     backendJson?: any;
     backendError?: boolean;
+    widgetParameter?: string;
   } = {},
-): Promise<{ log: string; widget: any; requests: string[]; files: Record<string, string | null> }> {
+): Promise<{
+  log: string;
+  widget: any;
+  requests: string[];
+  requestHeaders: Array<Record<string, string>>;
+  files: Record<string, string | null>;
+}> {
   const requests: string[] = [];
+  const requestHeaders: Array<Record<string, string>> = [];
   let resolveComplete: () => void = () => undefined;
   const completed = new Promise<void>((resolve) => {
     resolveComplete = resolve;
@@ -62,10 +70,12 @@ async function runWidget(
   class FakeRequest {
     method = 'GET';
     timeoutInterval = 0;
+    headers: Record<string, string> = {};
     constructor(readonly url: string) {
       requests.push(url);
     }
     async loadJSON(): Promise<any> {
+      requestHeaders.push({ ...this.headers });
       if (options.backendError || options.backendJson === undefined) {
         throw new Error('backend offline');
       }
@@ -89,7 +99,7 @@ async function runWidget(
     DrawContext: any,
     Path: any,
     Request: FakeRequest,
-    args: { widgetParameter: '9819' },
+    args: { widgetParameter: options.widgetParameter ?? '9819' },
     config: { widgetFamily: 'medium' },
     Script: {
       setWidget(value: any) {
@@ -121,6 +131,7 @@ async function runWidget(
     log: String(files['/iCloud/flow_widget_9819.log'] || ''),
     widget,
     requests,
+    requestHeaders,
     files,
   };
 }
@@ -245,4 +256,24 @@ test('widget prefers HTTP backend snapshot and refreshes local cache', async () 
     JSON.parse(String(files['/local/flow_9819.cache.json'])).total.remain_mb,
     4000,
   );
+});
+
+test('widget sends the Backend token header without putting the token in the request URL', async () => {
+  const token = ['review', 'token', '123'].join('-');
+  const backend = {
+    updated_at: Math.floor(Date.now() / 1000),
+    ok: true,
+    total: { total_mb: 5000, used_mb: 1000, remain_mb: 4000 },
+    packages: [],
+  };
+  const files: Record<string, string | null> = {};
+  const result = await runWidget(files, {
+    backendJson: backend,
+    widgetParameter: `9819@http://127.0.0.1:9999/checkin/v1/flow#token=${encodeURIComponent(token)}`,
+  });
+  assert.match(result.log, /OK remain=4000 .*src=http/);
+  assert.equal(result.requests.length, 1);
+  assert.equal(result.requests[0], 'http://127.0.0.1:9999/checkin/v1/flow?tail=9819');
+  assert.equal(result.requests[0]?.includes(token), false);
+  assert.equal(result.requestHeaders[0]?.['X-Backend-Token'], token);
 });

@@ -10,6 +10,7 @@ import {
 } from '../core/time';
 import { parseUrl } from '../core/url';
 import type { ServiceContext } from './context';
+import { parseAtTime } from './seckill';
 import { BASE, apiHeaders, assertSafeUrl, exchangeSession } from './cmcc';
 
 export const WED_ACT_URL =
@@ -223,7 +224,7 @@ export async function finishTasks(
     let done = false;
     try {
       const response = await finishOnce(tid);
-      const add = response.addDrawTimes;
+      const add = (response.data as JsonObject | undefined)?.addDrawTimes ?? response.addDrawTimes;
       lines.push(`[任务] ${title} 代做成功${add ? `，+${add} 次` : ''}`);
       done = true;
     } catch (error) {
@@ -274,7 +275,7 @@ export async function finishTasks(
           }
         }
         const response = await finishOnce(tid);
-        const add = response.addDrawTimes;
+        const add = (response.data as JsonObject | undefined)?.addDrawTimes ?? response.addDrawTimes;
         lines.push(`[任务] ${title} 代做成功${add ? `，+${add} 次` : ''}`);
         done = true;
       } catch (error) {
@@ -445,11 +446,9 @@ export async function seckillRun(
   let targetSeconds: number;
   let source: string;
   if (at) {
-    const parts = at.split(':').map((item) => Number(item));
-    const hour = parts[0] ?? 0;
-    const minute = parts[1] ?? 0;
-    const second = parts[2] ?? 0;
-    targetSeconds = cnWallTimeMs(nowServer, hour, minute, second) / 1000;
+    const parsedAt = parseAtTime(at);
+    targetSeconds =
+      cnWallTimeMs(nowServer, parsedAt.hour, parsedAt.minute, parsedAt.second) / 1000;
     source = `--at ${at}`;
   } else {
     const future = hours.filter(
@@ -467,7 +466,7 @@ export async function seckillRun(
     targetSeconds += 86400;
     source += '+1天';
   }
-  const targetWeekday = cnWeekday(targetSeconds * 1000);
+  const targetWeekday = cnWeekday(targetSeconds);
   if (targetWeekday !== 3 && !force) {
     lines.push(
       `目标日 ${formatCnDateTime(targetSeconds).slice(5, 10)} 为周` +

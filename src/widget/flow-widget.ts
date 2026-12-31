@@ -1,10 +1,29 @@
 const rawParameter = String(args.widgetParameter || '9819').trim();
 let TAIL = rawParameter;
 let BACKEND = 'http://127.0.0.1:9999/checkin/v1/flow';
-const atIndex = rawParameter.lastIndexOf('@');
+let BACKEND_TOKEN = '';
+let parameterBody = rawParameter;
+const fragmentAt = parameterBody.indexOf('#');
+if (fragmentAt >= 0) {
+  const fragment = parameterBody.slice(fragmentAt + 1);
+  parameterBody = parameterBody.slice(0, fragmentAt);
+  for (const pair of fragment.split('&')) {
+    const equals = pair.indexOf('=');
+    const key = equals >= 0 ? pair.slice(0, equals) : pair;
+    if (key !== 'token' || equals < 0) continue;
+    try {
+      BACKEND_TOKEN = decodeURIComponent(pair.slice(equals + 1));
+    } catch {
+      BACKEND_TOKEN = pair.slice(equals + 1);
+    }
+  }
+}
+const atIndex = parameterBody.lastIndexOf('@');
 if (atIndex > 0) {
-  TAIL = rawParameter.slice(0, atIndex).trim();
-  BACKEND = rawParameter.slice(atIndex + 1).trim();
+  TAIL = parameterBody.slice(0, atIndex).trim() || '9819';
+  BACKEND = parameterBody.slice(atIndex + 1).trim() || BACKEND;
+} else {
+  TAIL = parameterBody.trim() || '9819';
 }
 const FAMILY = config.widgetFamily || 'medium';
 const MAX_ROWS = FAMILY === 'small' ? 0 : FAMILY === 'large' ? 99 : 3;
@@ -212,6 +231,7 @@ async function readBackend(): Promise<{ data: any; info: Record<string, any> }> 
     const request = new RequestClass(url);
     request.method = 'GET';
     request.timeoutInterval = 8;
+    if (BACKEND_TOKEN) request.headers = { 'X-Backend-Token': BACKEND_TOKEN };
     const data = await request.loadJSON();
     if (data && data.total) {
       const serialized = JSON.stringify(data);

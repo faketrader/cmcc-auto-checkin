@@ -45,6 +45,7 @@ export interface Runtime {
   log(message: string): void;
   notify(title: string, subtitle: string, message: string): void;
   syncFlowWidget?(state: JsonObject, tail: string): string | undefined;
+  flowStorageIssue?(): string | undefined;
 }
 
 export interface LogEntry {

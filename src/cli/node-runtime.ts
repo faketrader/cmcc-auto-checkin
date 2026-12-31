@@ -7,6 +7,7 @@ import { constants as cryptoConstants } from 'node:crypto';
 import zlib from 'node:zlib';
 import { errorMessage } from '../core/errors';
 import { getRuntimeVersion } from '../core/logger';
+import { CMLIVE_BASE } from '../services/extra';
 import type {
   HeadersMap,
   JsonObject,
@@ -18,6 +19,17 @@ import type {
 } from '../core/types';
 
 const GENERIC_STATE_FILE = '.cmcc_backend_state.json';
+
+export function defaultStateDirectory(): string {
+  let entry = path.resolve(process.argv[1] || path.join(process.cwd(), 'dist/cli.js'));
+  try {
+    entry = fs.realpathSync(entry);
+  } catch {
+    // A virtual argv path can be used before any file exists.
+  }
+  const directory = path.dirname(entry);
+  return path.basename(directory) === 'dist' ? path.dirname(directory) : process.cwd();
+}
 
 function scriptableDirectory(): string {
   return (
@@ -38,7 +50,10 @@ export class NodeFileStore implements PersistentStore {
   private readonly root: string;
   private readonly iCloud: string;
 
-  constructor(root = process.env.CMCC_STATE_DIR || process.cwd(), iCloud = scriptableDirectory()) {
+  constructor(
+    root = process.env.CMCC_STATE_DIR || defaultStateDirectory(),
+    iCloud = scriptableDirectory(),
+  ) {
     this.root = path.resolve(root);
     this.iCloud = path.resolve(iCloud);
     fs.mkdirSync(this.root, { recursive: true });
@@ -93,8 +108,38 @@ export class NodeFileStore implements PersistentStore {
     }
   }
 
+  private flowSnapshotTimestamps(tail: string): number[] {
+    const values = new Set<number>();
+    try {
+      const stored = JSON.parse(this.generic[`flow-snapshot-index:${tail}`] || '[]');
+      if (Array.isArray(stored)) {
+        for (const value of stored) {
+          const timestamp = Number(value);
+          if (Number.isSafeInteger(timestamp) && timestamp > 0) values.add(timestamp);
+        }
+      }
+    } catch {
+      // Corrupt state is rebuilt from the snapshot filenames below.
+    }
+    try {
+      const prefix = `flow_${tail}_`;
+      for (const name of fs.readdirSync(this.iCloud)) {
+        if (!name.startsWith(prefix) || !name.endsWith('.json')) continue;
+        const raw = name.slice(prefix.length, -'.json'.length);
+        if (!/^\d+$/.test(raw)) continue;
+        const timestamp = Number(raw);
+        if (Number.isSafeInteger(timestamp) && timestamp > 0) values.add(timestamp);
+      }
+    } catch {
+      // A missing iCloud directory simply has no legacy snapshots to index.
+    }
+    return Array.from(values).sort((a, b) => a - b);
+  }
+
   get(key: string): string | undefined {
     if (key === 'profile-index') return JSON.stringify(this.scanProfileTails());
+    const snapshotIndex = /^flow-snapshot-index:([A-Za-z0-9_-]+)$/.exec(key);
+    if (snapshotIndex) return JSON.stringify(this.flowSnapshotTimestamps(snapshotIndex[1] as string));
     const mapped = this.mappedPath(key);
     if (mapped.generic) return this.generic[key];
     try {
@@ -113,11 +158,11 @@ export class NodeFileStore implements PersistentStore {
       return;
     }
     const file = mapped.file as string;
-    fs.mkdirSync(path.dirname(file), { recursive: true });
     if (mapped.direct) {
       fs.writeFileSync(file, value, 'utf8');
       return;
     }
+    fs.mkdirSync(path.dirname(file), { recursive: true });
     const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(temp, value, { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(temp, file);
@@ -163,6 +208,12 @@ function decodeBody(buffer: Buffer, encoding: string): Buffer {
   return buffer;
 }
 
+export function usesLegacyTls(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, '');
+  if (host === '10086.cn' || host.endsWith('.10086.cn')) return true;
+  return host === new URL(CMLIVE_BASE).hostname.toLowerCase();
+}
+
 class NodeTransport implements Transport {
   request(request: TransportRequest): Promise<TransportResponse> {
     return new Promise((resolve, reject) => {
@@ -196,9 +247,11 @@ class NodeTransport implements Transport {
         rejectUnauthorized: true,
       };
       if (isHttps) {
-        options.ciphers = 'DEFAULT@SECLEVEL=1';
-        options.secureOptions =
-          (options.secureOptions || 0) | cryptoConstants.SSL_OP_LEGACY_SERVER_CONNECT;
+        if (usesLegacyTls(target.hostname)) {
+          options.ciphers = 'DEFAULT@SECLEVEL=1';
+          options.secureOptions =
+            (options.secureOptions || 0) | cryptoConstants.SSL_OP_LEGACY_SERVER_CONNECT;
+        }
       }
       const client = isHttps ? https : http;
       const req = client.request(options, (res) => {
@@ -274,6 +327,14 @@ export function createNodeRuntime(options: { root?: string; env?: Record<string,
     notify(): void {
       // Native notifications are supplied through ServerChan/Bark in config.
     },
+    flowStorageIssue(): string | undefined {
+      const directory = fileStore.iCloudDirectory();
+      if (fs.existsSync(directory)) return undefined;
+      return (
+        `找不到 ${directory}\n` +
+        '先在 iPhone 上安装 Scriptable（免费）并打开一次，目录才会出现。'
+      );
+    },
     syncFlowWidget(state: JsonObject, tail: string): string | undefined {
       const source =
         process.env.CMCC_WIDGET_SOURCE ||
@@ -311,7 +372,6 @@ export function createNodeRuntime(options: { root?: string; env?: Record<string,
         return undefined;
       }
       try {
-        fs.mkdirSync(path.dirname(destination), { recursive: true });
         fs.copyFileSync(source, destination);
         state.widget_mtime = mtime;
         return `已同步 flow.js(${wantedVersion}) → ${destination}`;

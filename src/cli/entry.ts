@@ -29,10 +29,12 @@ interface ParsedArgs {
   command: string;
   flags: Record<string, string | true>;
   positionals: string[];
+  claim?: boolean;
 }
 
 const BOOLEAN_FLAGS = new Set([
   'dry-run',
+  'claim',
   'no-claim',
   'tasks',
   'games',
@@ -54,6 +56,58 @@ const BOOLEAN_FLAGS = new Set([
 ]);
 
 const OPTIONAL_VALUE_FLAGS = new Set(['exchange']);
+const VALUE_FLAGS = new Set([
+  'config',
+  'delay',
+  'at',
+  'lead',
+  'interval',
+  'max-attempts',
+  'timeout',
+  'har',
+  'phone',
+]);
+const KNOWN_FLAGS = new Set([
+  ...BOOLEAN_FLAGS,
+  ...OPTIONAL_VALUE_FLAGS,
+  ...VALUE_FLAGS,
+]);
+const COMMON_FLAGS = new Set(['help', 'version']);
+const COMMAND_FLAGS: Record<string, Set<string>> = {
+  sign: new Set(['config', 'dry-run', 'claim', 'no-claim', 'tasks', 'games', 'wed', 'seed', 'gold', 'delay']),
+  daily: new Set(['config', 'dry-run', 'claim', 'no-claim', 'tasks', 'games', 'wed', 'seed', 'gold', 'delay']),
+  wed: new Set([
+    'config',
+    'dry-run',
+    'delay',
+    'seckill',
+    'at',
+    'force',
+    'lead',
+    'interval',
+    'max-attempts',
+  ]),
+  rate: new Set(['config', 'dry-run', 'exchange']),
+  seed: new Set(['config', 'dry-run', 'no-sign', 'no-claim', 'check-auth']),
+  gold: new Set(['config', 'dry-run']),
+  seckill: new Set(['config', 'dry-run', 'once', 'at', 'interval', 'lead', 'max-attempts']),
+  fee: new Set(['config']),
+  flow: new Set(['config', 'dry-run', 'force', 'self-test', 'install-launchd']),
+  liaoning: new Set(['config', 'dry-run']),
+  session: new Set([
+    'config',
+    'self-test',
+    'har',
+    'refresh',
+    'show',
+    'print-template',
+    'phone',
+    'force',
+    'timeout',
+  ]),
+  'self-test': new Set(),
+  version: new Set(),
+};
 
 function parseArgs(argv: string[]): ParsedArgs {
   const args = [...argv];
@@ -61,24 +115,40 @@ function parseArgs(argv: string[]): ParsedArgs {
   if (args.length && !args[0]?.startsWith('-')) command = args.shift() as string;
   const flags: Record<string, string | true> = {};
   const positionals: string[] = [];
+  let claim: boolean | undefined;
   while (args.length) {
     const token = args.shift() as string;
+    if (token === '-h') {
+      flags.help = true;
+      continue;
+    }
+    if (token === '-v') {
+      flags.version = true;
+      continue;
+    }
     if (!token.startsWith('--')) {
       positionals.push(token);
       continue;
     }
     const without = token.slice(2);
     const equals = without.indexOf('=');
-    if (equals >= 0) {
-      flags[without.slice(0, equals)] = without.slice(equals + 1);
-      continue;
+    const name = equals >= 0 ? without.slice(0, equals) : without;
+    const inlineValue = equals >= 0 ? without.slice(equals + 1) : undefined;
+    if (!KNOWN_FLAGS.has(name)) {
+      throw new UsageError(`未知参数: --${name}`);
     }
-    const name = without;
     if (BOOLEAN_FLAGS.has(name)) {
+      if (inlineValue !== undefined) throw new UsageError(`--${name} 不接受参数值`);
       flags[name] = true;
+      if (name === 'claim') claim = true;
+      if (name === 'no-claim') claim = false;
       continue;
     }
     if (OPTIONAL_VALUE_FLAGS.has(name)) {
+      if (inlineValue !== undefined) {
+        flags[name] = inlineValue === '' ? true : inlineValue;
+        continue;
+      }
       const next = args[0];
       if (next !== undefined && !next.startsWith('--')) {
         flags[name] = args.shift() as string;
@@ -87,11 +157,29 @@ function parseArgs(argv: string[]): ParsedArgs {
       }
       continue;
     }
-    const next = args[0];
-    if (next !== undefined && !next.startsWith('--')) flags[name] = args.shift() as string;
-    else flags[name] = true;
+    if (inlineValue !== undefined) {
+      if (inlineValue === '') throw new UsageError(`--${name} 需要参数值`);
+      flags[name] = inlineValue;
+      continue;
+    }
+    const next = args.shift();
+    if (next === undefined || next.startsWith('--')) {
+      throw new UsageError(`--${name} 需要参数值`);
+    }
+    flags[name] = next;
   }
-  return { command, flags, positionals };
+  if (positionals.length) throw new UsageError(`无法识别的参数: ${positionals.join(' ')}`);
+  return { command, flags, positionals, claim };
+}
+
+function validateCommandArgs(args: ParsedArgs): void {
+  const allowed = COMMAND_FLAGS[args.command];
+  if (!allowed) throw new UsageError(`未知命令: ${args.command}`);
+  for (const name of Object.keys(args.flags)) {
+    if (!COMMON_FLAGS.has(name) && !allowed.has(name)) {
+      throw new UsageError(`参数 --${name} 不适用于 ${args.command}`);
+    }
+  }
 }
 
 function flagString(args: ParsedArgs, name: string, fallback = ''): string {
@@ -103,7 +191,8 @@ function flagNumber(args: ParsedArgs, name: string, fallback: number): number {
   const value = args.flags[name];
   if (typeof value !== 'string') return fallback;
   const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : fallback;
+  if (!Number.isFinite(parsed)) throw new UsageError(`--${name} 需要数字: ${value}`);
+  return parsed;
 }
 
 function hasFlag(args: ParsedArgs, name: string): boolean {
@@ -123,17 +212,19 @@ function readJsonFile(configPath: string, optional: boolean): Record<string, any
   return parsed;
 }
 
-function writeConfigToken(configPath: string, phone: string, cookie: string): boolean {
+function writeConfigToken(configPath: string, phone: string, cookie: string): string {
   const absolute = path.resolve(configPath);
-  if (!fs.existsSync(absolute)) return false;
+  if (!fs.existsSync(absolute)) return `未回写 app_token：配置文件不存在 ${absolute}`;
   try {
     const raw = readJsonFile(absolute, false);
-    if (String(raw.phone || '') !== phone) return false;
+    if (String(raw.phone || '') !== phone) {
+      return `配置文件手机号与续期账号不一致，跳过回写 ${absolute}`;
+    }
     raw.app_token = cookie;
     fs.writeFileSync(absolute, `${JSON.stringify(raw, null, 2)}\n`, 'utf8');
-    return true;
-  } catch {
-    return false;
+    return '';
+  } catch (error) {
+    return `回写 app_token 失败: ${errorMessage(error)}`;
   }
 }
 
@@ -141,7 +232,7 @@ function printHelp(): void {
   console.log(`中国移动自动签到 TypeScript CLI ${getRuntimeVersion()}
 
 用法:
-  cli sign|daily [--config config.json] [--dry-run] [--no-claim] [--tasks] [--games] [--seed] [--wed] [--gold] [--delay 600]
+  cli sign|daily [--config config.json] [--dry-run] [--claim|--no-claim] [--tasks] [--games] [--seed] [--wed] [--gold] [--delay 600]
   cli wed [--dry-run] [--delay N] [--seckill] [--at HH:MM:SS] [--force] [--lead 0.4] [--interval 0.35] [--max-attempts 120]
   cli rate [--dry-run] [--exchange [PRIZE_ID]]
   cli seed [--dry-run] [--no-sign] [--no-claim] [--check-auth]
@@ -198,7 +289,9 @@ async function runSession(
   });
   if (result.ok) {
     if (configPath && result.cookie) {
-      writeConfigToken(configPath, String(profile.phone || ''), String(result.cookie));
+      const problem = writeConfigToken(configPath, String(profile.phone || ''), String(result.cookie));
+      if (problem) logger.warn(problem);
+      else logger.info(`已回写 ${path.resolve(configPath)} 的 app_token`);
     }
     logger.info(
       `现签成功：${result.province || ''} ${result.city || ''}，${ctx.session.describe(profile)}`,
@@ -280,18 +373,23 @@ function installLaunchd(
 
 async function main(): Promise<number> {
   const args = parseArgs(process.argv.slice(2));
-  if (!args.command && (hasFlag(args, 'version') || process.argv.includes('--version'))) {
+  if (hasFlag(args, 'version')) {
     console.log(getRuntimeVersion());
     return 0;
   }
-  if (!args.command || args.command === 'help' || hasFlag(args, 'help') || args.flags.version === true) {
+  if (!args.command || args.command === 'help' || hasFlag(args, 'help')) {
     printHelp();
     return 0;
   }
+  validateCommandArgs(args);
   const runtime = createNodeRuntime();
   const logger = new Logger(runtime, 'cli');
   const ctx = createContext(runtime, logger);
-  const configPath = flagString(args, 'config', 'config.json');
+  const defaultConfigPath =
+    args.command === 'seed' || args.command === 'liaoning'
+      ? path.join(runtime.fileStore.rootDirectory(), 'config.json')
+      : 'config.json';
+  const configPath = flagString(args, 'config', defaultConfigPath);
 
   if (args.command === 'session') return runSession(args, runtime, logger);
   if (args.command === 'self-test') {
@@ -312,7 +410,8 @@ async function main(): Promise<number> {
     return installLaunchd(args, runtime, logger);
   }
 
-  const raw = readJsonFile(configPath, args.command === 'sign' || args.command === 'daily');
+  const configOptional = new Set(['sign', 'daily', 'wed', 'rate', 'gold', 'seckill', 'fee']);
+  const raw = readJsonFile(configPath, configOptional.has(args.command));
   const account = accountFromConfig(raw);
   const cfg = runtimeConfig(runtime, account, raw, {
     env: process.env,
@@ -336,7 +435,7 @@ async function main(): Promise<number> {
     try {
       const result = await new SignService(ctx).run(cfg, {
         dryRun: hasFlag(args, 'dry-run'),
-        claim: !hasFlag(args, 'no-claim'),
+        claim: args.claim ?? true,
         tasks: hasFlag(args, 'tasks') || args.command === 'daily',
         games: hasFlag(args, 'games') || args.command === 'daily',
         wed: hasFlag(args, 'wed') || args.command === 'daily',

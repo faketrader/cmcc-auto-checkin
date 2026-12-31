@@ -5,7 +5,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createNodeRuntime, NodeFileStore } from '../src/cli/node-runtime';
+import {
+  createNodeRuntime,
+  defaultStateDirectory,
+  NodeFileStore,
+  usesLegacyTls,
+} from '../src/cli/node-runtime';
+import { CheckinConfig } from '../src/core/config';
+import { Logger } from '../src/core/logger';
+import { CMLIVE_BASE } from '../src/services/extra';
+import { createContext } from '../src/services/context';
+import { FlowService, pruneFlowSnapshots } from '../src/services/flow';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const cli = path.join(root, 'dist/cli.js');
@@ -26,6 +36,11 @@ test('built CLI reports version, help and embedded self-tests', () => {
   const versionRun = runCli(['--version']);
   assert.equal(versionRun.status, 0, versionRun.stderr);
   assert.equal(versionRun.stdout.trim(), version);
+  for (const args of [['version'], ['sign', '--version'], ['sign', '--claim', '--version'], ['-v']]) {
+    const alternate = runCli(args);
+    assert.equal(alternate.status, 0, alternate.stderr);
+    assert.equal(alternate.stdout.trim(), version, args.join(' '));
+  }
 
   const help = runCli(['help']);
   assert.equal(help.status, 0, help.stderr);
@@ -80,6 +95,119 @@ test('CLI session commands read existing profiles from state directory', () => {
     assert.match(missing.stderr, /缺少 app_token/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('legacy TLS compatibility is limited to the mobile endpoints that require it', () => {
+  const cmliveHost = new URL(CMLIVE_BASE).hostname;
+  for (const host of ['wx.10086.cn', 'client.app.coc.10086.cn', 'touch.10086.cn', cmliveHost]) {
+    assert.equal(usesLegacyTls(host), true, host);
+  }
+  for (const host of [
+    'sctapi.ftqq.com',
+    'api.day.app',
+    'v.example-cs.cn',
+    'example.com',
+    '10086.cn.evil.example',
+  ]) {
+    assert.equal(usesLegacyTls(host), false, host);
+  }
+});
+
+test('CLI state defaults to the project root instead of the caller working directory', () => {
+  const previous = process.argv[1];
+  try {
+    process.argv[1] = path.join(root, 'dist/cli.js');
+    assert.equal(defaultStateDirectory(), root);
+  } finally {
+    if (previous === undefined) delete process.argv[1];
+    else process.argv[1] = previous;
+  }
+});
+
+test('CLI rejects unknown flags and invalid numeric values before doing any work', () => {
+  for (const args of [
+    ['sign', '--dryrun'],
+    ['sign', '--dry-run=false'],
+    ['sign', '--no_claim'],
+    ['sign', 'extra-positional'],
+  ]) {
+    const result = runCli(args);
+    assert.equal(result.status, 1, args.join(' '));
+    assert.match(result.stderr, /未知参数|不接受参数值|无法识别的参数/);
+  }
+  const numeric = runCli(['sign', '--delay', 'not-a-number']);
+  assert.equal(numeric.status, 1);
+  assert.match(numeric.stderr, /--delay 需要数字/);
+});
+
+test('environment-only scheduled commands do not require a config.json file', () => {
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'cmcc-env-only-'));
+  try {
+    for (const command of ['sign', 'daily', 'wed', 'rate', 'gold', 'seckill', 'fee']) {
+      const result = runCli([command], {
+        CMCC_STATE_DIR: state,
+        CMCC_APP_TOKEN: '',
+        CMCC_PHONE: '',
+        CMCC_PROVINCE_CODE: '',
+        CMCC_CITY_CODE: '',
+        CMCC_SESSION_TEMPLATE: '',
+        CMCC_BARK_URL: '',
+        CMCC_SERVERCHAN_SENDKEY: '',
+        CMCC_COC3_TICKET: '',
+      });
+      assert.equal(result.status, 1, command);
+      assert.doesNotMatch(result.stderr, /配置文件不存在/, command);
+      assert.match(result.stderr, /缺少 app_token/, command);
+    }
+  } finally {
+    fs.rmSync(state, { recursive: true, force: true });
+  }
+});
+
+test('flow returns the legacy exit code 3 when Scriptable iCloud storage is absent', async () => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cmcc-no-icloud-'));
+  const missing = path.join(rootDir, 'Scriptable');
+  const previous = process.env.CMCC_ICLOUD_DIR;
+  try {
+    process.env.CMCC_ICLOUD_DIR = missing;
+    const runtime = createNodeRuntime({ root: rootDir });
+    const ctx = createContext(runtime, new Logger(runtime, 'test'));
+    const result = await new FlowService(ctx).run(
+      new CheckinConfig({ phone: '15100000000', app_token: 'token' }),
+      { force: true },
+    );
+    assert.equal(result.rc, 3);
+    assert.match(result.summary, /Scriptable/);
+    assert.equal(fs.existsSync(missing), false);
+  } finally {
+    if (previous === undefined) delete process.env.CMCC_ICLOUD_DIR;
+    else process.env.CMCC_ICLOUD_DIR = previous;
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test('Node snapshot pruning also removes legacy unindexed rotated snapshots', () => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cmcc-legacy-flow-'));
+  const cloudDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cmcc-legacy-cloud-'));
+  const previous = process.env.CMCC_ICLOUD_DIR;
+  try {
+    fs.writeFileSync(path.join(cloudDir, 'flow_9819_1000.json'), '{"old":true}');
+    fs.writeFileSync(path.join(cloudDir, 'flow_9819_1999999000000.json'), '{"new":true}');
+    process.env.CMCC_ICLOUD_DIR = cloudDir;
+    const runtime = createNodeRuntime({ root: rootDir });
+    const ctx = createContext(runtime, new Logger(runtime, 'test'));
+    pruneFlowSnapshots(ctx, '9819', 1999999999);
+    assert.equal(fs.existsSync(path.join(cloudDir, 'flow_9819_1000.json')), false);
+    assert.equal(fs.existsSync(path.join(cloudDir, 'flow_9819_1999999000000.json')), true);
+    assert.deepEqual(JSON.parse(runtime.store.get('flow-snapshot-index:9819') || '[]'), [
+      1999999000000,
+    ]);
+  } finally {
+    if (previous === undefined) delete process.env.CMCC_ICLOUD_DIR;
+    else process.env.CMCC_ICLOUD_DIR = previous;
+    fs.rmSync(rootDir, { recursive: true, force: true });
+    fs.rmSync(cloudDir, { recursive: true, force: true });
   }
 });
 

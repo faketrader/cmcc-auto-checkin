@@ -1,4 +1,10 @@
-import { accountFromConfig, CheckinConfig, redactConfig, runtimeConfig } from '../core/config';
+import {
+  accountFromConfig,
+  accountName,
+  CheckinConfig,
+  redactConfig,
+  runtimeConfig,
+} from '../core/config';
 import { AppError, errorMessage, UsageError } from '../core/errors';
 import { asBool, asInt, asNumber } from '../core/format';
 import { Logger, getRuntimeVersion } from '../core/logger';
@@ -108,8 +114,22 @@ function parseBackendRequest(req: BackendRequest): ParsedRequest {
   const question = rawPath.indexOf('?');
   const pathname = question >= 0 ? rawPath.slice(0, question) : rawPath;
   const query = parseQuery(question >= 0 ? rawPath.slice(question) : '');
-  let method = String(req.method || '').toUpperCase();
-  if (!method) method = req.body ? 'POST' : 'GET';
+  let method = String(req.method || '').trim().toUpperCase();
+  if (!method) {
+    const hasBody = req.body !== undefined && req.body !== null && String(req.body).trim() !== '';
+    const defaultGetRoutes = new Set([
+      `${API_PREFIX}/health`,
+      `${API_PREFIX}/version`,
+      `${API_PREFIX}/config`,
+      `${API_PREFIX}/accounts`,
+      `${API_PREFIX}/flow`,
+      `${API_PREFIX}/flow/latest`,
+      `${API_PREFIX}/session/show`,
+      `${API_PREFIX}/session/template`,
+      `${API_PREFIX}/self-test`,
+    ]);
+    method = hasBody || !defaultGetRoutes.has(pathname) ? 'POST' : 'GET';
+  }
   return { method, pathname: pathname.replace(/\/+$/, '') || '/', query, body: parseBody(req) };
 }
 
@@ -215,8 +235,10 @@ async function dispatchTask(
 
   if (task === 'session/refresh' || task === 'refresh') {
     let profile: JsonObject;
-    let account = '';
-    let storedCfg: JsonObject | undefined;
+    let account =
+      body.account !== undefined && body.account !== null && String(body.account).trim() !== ''
+        ? accountName(body.account)
+        : '';
     if (body.profile && typeof body.profile === 'object') {
       profile = body.profile as JsonObject;
     } else if (body.har || body.har_json) {
@@ -229,7 +251,6 @@ async function dispatchTask(
     } else {
       const resolved = resolveConfig(ctx, { account: accountInput, config: inlineConfig });
       account = resolved.account;
-      storedCfg = resolved.raw;
       const found = ctx.session.profileForConfig(resolved.cfg);
       if (!found) throw new UsageError('没有 profile 或 session_template，请先导入 HAR');
       profile = found;
@@ -240,12 +261,27 @@ async function dispatchTask(
       configPath: '',
     });
     let persisted = false;
-    if (result.ok && result.cookie && storedCfg && account) {
-      const old = ctx.configs.read(account);
-      if (old && String(old.phone || '') === String(profile.phone || '')) {
-        ctx.configs.save(account, { ...old, app_token: String(result.cookie) });
+    if (result.ok && result.cookie) {
+      const phone = String(profile.phone || '');
+      const targets: Array<{ account: string; raw: JsonObject }> = [];
+      if (account) {
+        const old = ctx.configs.read(account);
+        if (old && phone && String(old.phone || '') === phone) {
+          targets.push({ account, raw: old });
+        }
+      } else if (phone) {
+        for (const name of ctx.configs.list()) {
+          const old = ctx.configs.read(name);
+          if (old && String(old.phone || '') === phone) {
+            targets.push({ account: name, raw: old });
+          }
+        }
+      }
+      for (const target of targets) {
+        ctx.configs.save(target.account, { ...target.raw, app_token: String(result.cookie) });
         persisted = true;
       }
+      if (!account && targets[0]) account = targets[0].account;
     }
     const ok = Boolean(result.ok);
     const summary = ok

@@ -49,7 +49,7 @@ export class CheckinConfig implements AccountConfig {
     const env = options.env || {};
     const pick = (envName: string, key: keyof AccountConfig, fallback: any): any => {
       const envValue = env[envName];
-      if (envValue !== undefined && envValue !== '') return envValue;
+      if (envValue !== undefined) return envValue;
       const rawValue = raw[key];
       return rawValue !== undefined && rawValue !== null ? rawValue : fallback;
     };
@@ -78,10 +78,10 @@ export class CheckinConfig implements AccountConfig {
     );
     this.coc3_wtac = String(raw.coc3_wtac || DEFAULTS.coc3_wtac);
     this.fee_session_cookie = String(
-      env.CMCC_FEE_SESSION || raw.fee_session_cookie || '',
+      raw.fee_session_cookie || env.CMCC_FEE_SESSION || '',
     );
     this.fee_prov_code = String(
-      env.CMCC_FEE_PROV || raw.fee_prov_code || raw.province_code || DEFAULTS.fee_prov_code,
+      env.CMCC_FEE_PROV || raw.fee_prov_code || this.province_code || DEFAULTS.fee_prov_code,
     );
     this.jwt = String(raw.jwt || '');
     this.network_policy = String(
@@ -158,6 +158,7 @@ const SECRET_FIELDS = new Set([
   'jwt',
   'session_template',
   'serverchan_sendkey',
+  'bark_url',
   'backend_token',
 ]);
 

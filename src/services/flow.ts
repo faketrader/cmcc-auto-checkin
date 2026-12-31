@@ -464,18 +464,24 @@ export class FlowService {
       log.info('夜间时段，跳过');
       return { rc: 0, summary: '夜间时段，跳过', lines: ['夜间时段，跳过'], data: { skipped: 'night' } };
     }
+    if (!dry) {
+      const storageIssue = this.ctx.runtime.flowStorageIssue?.();
+      if (storageIssue) {
+        log.error(storageIssue);
+        return {
+          rc: 3,
+          summary: storageIssue,
+          lines: storageIssue.split('\n'),
+          data: { iCloudAvailable: false },
+        };
+      }
+    }
     const state = this.ctx.store.flowState(tail);
     const blocked = this.ctx.session.riskBlockedUntil(tail);
     if (blocked > now) {
       const message = `风控静默中，跳过（至 ${formatCnDateTime(blocked).slice(5, 16)}）`;
       log.info(message);
       return { rc: 0, summary: message, lines: [message], data: { skipped: 'risk' } };
-    }
-    const profile = this.ctx.session.profileForConfig(cfg);
-    if (!profile) {
-      const message = '没有可用的会话模板或 profile';
-      log.error(message);
-      return { rc: 1, summary: message, lines: [message] };
     }
     if (!dry && this.ctx.runtime.syncFlowWidget) {
       const syncMessage = this.ctx.runtime.syncFlowWidget(state, tail);
@@ -486,6 +492,8 @@ export class FlowService {
     }
     let snap: JsonObject;
     try {
+      const profile = this.ctx.session.profileForConfig(cfg);
+      if (!profile) throw new Error('没有可用的会话模板或 profile');
       snap = normalizeFlow(
         await fetchFlow(this.ctx, profile, 25, cfg.network_policy || undefined),
         now,

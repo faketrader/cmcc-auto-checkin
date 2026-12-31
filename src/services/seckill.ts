@@ -154,6 +154,7 @@ export async function waitUntil(
   referer: string,
 ): Promise<void> {
   const log = ctx.logger.child('cmcc_seckill');
+  if (!Number.isFinite(target)) throw new Error(`等待目标时间无效: ${target}`);
   while (true) {
     const remain = target - ctx.runtime.now();
     if (remain <= 0) return;
@@ -230,6 +231,18 @@ export interface MarkSeckillOptions {
   interval?: number;
   lead?: number;
   maxAttempts?: number;
+}
+
+export function parseAtTime(value: string): { hour: number; minute: number; second: number } {
+  const match = /^(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$/.exec(value.trim());
+  if (!match) throw new Error(`--at 时间格式不合法: ${value}（应为 HH:MM 或 HH:MM:SS）`);
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  const second = match[3] === undefined ? 0 : Number(match[3]);
+  if (hour > 23 || minute > 59 || second > 59) {
+    throw new Error(`--at 时间超出范围: ${value}（小时 00-23，分/秒 00-59）`);
+  }
+  return { hour, minute, second };
 }
 
 export class SeckillService {
@@ -353,12 +366,12 @@ export class SeckillService {
       };
     }
     if (at) {
-      const parts = at.split(':').map(Number);
+      const parsedAt = parseAtTime(at);
       startServerMs = cnWallTimeMs(
         this.ctx.runtime.now(),
-        parts[0] ?? 0,
-        parts[1] ?? 0,
-        parts[2] ?? 0,
+        parsedAt.hour,
+        parsedAt.minute,
+        parsedAt.second,
       );
       active = false;
       log.info(`开抢时刻被 --at 覆盖为 ${formatCnTime(startServerMs / 1000)}`);

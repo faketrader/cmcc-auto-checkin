@@ -20,6 +20,7 @@ async function runQxRequest(
   request: Record<string, any>,
   prefs: Map<string, string>,
   fetchHandler: (request: any) => Promise<any>,
+  environment: Record<string, any> = {},
 ): Promise<BundleResult> {
   let resolveDone: (value: BundleResult) => void = () => undefined;
   const completed = new Promise<BundleResult>((resolve) => {
@@ -51,7 +52,12 @@ async function runQxRequest(
     qxPrefs,
     (...args: any[]) => notifyCalls.push(args),
     (result: BundleResult) => resolveDone(result),
-    { executor: 'http-backend', version: 'test', sourcePath: 'dist/quanx-backend.js' },
+    {
+      executor: 'http-backend',
+      version: 'test',
+      sourcePath: 'dist/quanx-backend.js',
+      ...environment,
+    },
     { log: (...args: any[]) => logs.push(args.join(' ')) },
   );
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -169,4 +175,35 @@ test('built bundle accepts nested config and namespaces $prefs keys', async () =
   assert.ok(
     Array.from(prefs.keys()).some((key) => key.endsWith('config:network')),
   );
+});
+
+test('built bundle reads the optional access token from the Quantumult X script URL fragment', async () => {
+  const token = ['local', 'qx', 'review', 'token'].join('-');
+  const prefs = new Map<string, string>();
+  const environment = {
+    sourcePath: `https://raw.githubusercontent.com/example/repo/main/quanx-backend.js#tag=demo&token=${encodeURIComponent(token)}`,
+  };
+  const denied = await runQxRequest(
+    { url: 'http://127.0.0.1:9999/checkin/v1/health', path: '/checkin/v1/health', headers: {} },
+    prefs,
+    async () => {
+      throw new Error('no network expected');
+    },
+    environment,
+  );
+  assert.equal(denied.status, 'HTTP/1.1 401 Unauthorized');
+  const allowed = await runQxRequest(
+    {
+      url: 'http://127.0.0.1:9999/checkin/v1/health',
+      path: '/checkin/v1/health',
+      headers: { 'X-Backend-Token': token },
+    },
+    prefs,
+    async () => {
+      throw new Error('no network expected');
+    },
+    environment,
+  );
+  assert.equal(allowed.status, 'HTTP/1.1 200 OK');
+  assert.equal(JSON.parse(allowed.body).ok, true);
 });

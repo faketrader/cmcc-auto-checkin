@@ -215,9 +215,17 @@ export async function runLottery(
       'GET',
       `/qwhdhub/diyLottery/lotterySafely/${cfg.component}`,
     );
-    const won =
+    const candidate =
       response.code === 'SUCCESS' && Array.isArray(response.data)
         ? response.data[0]
+        : undefined;
+    // The Python implementation used truthiness here: `{}` and `[]` mean
+    // "no prize", while JavaScript objects/arrays are always truthy. Normalize
+    // those empty containers before deciding whether to stop on a miss.
+    const won =
+      candidate &&
+      (typeof candidate !== 'object' || Object.keys(candidate as object).length > 0)
+        ? candidate
         : undefined;
     if (won) {
       results.push(String(won.prizeName || '?'));

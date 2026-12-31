@@ -4,6 +4,13 @@ import {
   API_PREFIX,
   handleBackendRequest,
 } from '../src/backend/app';
+import {
+  aesCbcEncrypt,
+  base64EncodeBytes,
+  encodeUtf8,
+} from '../src/core/crypto';
+import { ConfigRepository } from '../src/core/config';
+import { REQ_IV, RESP_KEY, REFRESH_PATH } from '../src/services/session';
 import { header, MockRuntime, response } from './helpers';
 
 function parse(responseBody: string): any {
@@ -233,4 +240,91 @@ test('backend self-test route exercises embedded fixture without network', async
   const payload = parse(result.body);
   assert.equal(payload.ok, true);
   assert.match(payload.summary, /self-test OK/);
+});
+
+test('missing HTTP method is inferred for GET and bodyless POST routes', async () => {
+  const runtime = new MockRuntime(() => {
+    throw new Error('implicit self-test must stay offline');
+  });
+  const getHealth = await handleBackendRequest(runtime, {
+    path: `${API_PREFIX}/health`,
+  });
+  assert.equal(getHealth.statusCode, 200);
+  const postSelfTest = await handleBackendRequest(runtime, {
+    path: `${API_PREFIX}/run/self-test`,
+    body: '',
+  });
+  assert.equal(postSelfTest.statusCode, 200);
+  assert.equal(parse(postSelfTest.body).task, 'self-test');
+});
+
+test('session refresh persists a renewed app_token for profile and phone-selected accounts', async () => {
+  const encrypted = base64EncodeBytes(
+    aesCbcEncrypt(
+      RESP_KEY,
+      REQ_IV,
+      encodeUtf8(
+        JSON.stringify({
+          retCode: '000000',
+          rspBody: { validityTerm: 1800000000000, provinceName: '湖南', cityName: '长沙' },
+        }),
+      ),
+    ),
+  );
+  const runtime = new MockRuntime(
+    (request) => {
+      assert.equal(request.url, `https://client.app.coc.10086.cn${REFRESH_PATH}`);
+      return response(200, encrypted, {
+        'set-cookie': ['JSESSIONID=renewed-session; Path=/; Secure', 'UID=user-1; Path=/'],
+      });
+    },
+    { now: Date.UTC(2026, 11, 31, 0, 0, 0) / 1000 },
+  );
+  const saved = await handleBackendRequest(runtime, {
+    method: 'POST',
+    path: `${API_PREFIX}/config`,
+    body: JSON.stringify({
+      account: 'main',
+      phone: '15100000000',
+      app_token: 'old-token',
+    }),
+  });
+  assert.equal(saved.statusCode, 200);
+  const profile = {
+    url: `https://client.app.coc.10086.cn${REFRESH_PATH}`,
+    cookie: 'JSESSIONID=old; UID=old',
+    template: { tel: '15100000000', xk: 'xk' },
+    xk: 'xk',
+    phone: '15100000000',
+  };
+  const explicit = await handleBackendRequest(runtime, {
+    method: 'POST',
+    path: `${API_PREFIX}/session/refresh`,
+    body: JSON.stringify({ account: 'main', force: true, profile }),
+  });
+  const explicitPayload = parse(explicit.body);
+  assert.equal(explicit.statusCode, 200, explicit.body);
+  assert.equal(explicitPayload.ok, true, explicit.body);
+  assert.equal(explicitPayload.data.config_persisted, true);
+  assert.match(
+    String(JSON.parse(runtime.store.get('config:main') || '{}').app_token),
+    /JSESSIONID=renewed-session/,
+  );
+
+  // 未显式传 account 时，按 profile 手机号匹配已保存账号并回写。
+  const repo = new ConfigRepository(runtime.store);
+  repo.save('main', { ...(repo.read('main') || {}), app_token: 'stale-token' });
+  const matched = await handleBackendRequest(runtime, {
+    method: 'POST',
+    path: `${API_PREFIX}/session/refresh`,
+    body: JSON.stringify({ profile, phone: '0000', force: true }),
+  });
+  const matchedPayload = parse(matched.body);
+  assert.equal(matchedPayload.ok, true, matched.body);
+  assert.equal(matchedPayload.data.config_persisted, true);
+  assert.equal(matchedPayload.account, 'main');
+  assert.match(
+    String(JSON.parse(runtime.store.get('config:main') || '{}').app_token),
+    /JSESSIONID=renewed-session/,
+  );
 });

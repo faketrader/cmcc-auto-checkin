@@ -2,14 +2,14 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { CheckinConfig } from '../src/core/config';
 import { parseQuery, parseUrl } from '../src/core/url';
-import { createTestContext, response } from './helpers';
+import { createTestContext, MockRuntime, response } from './helpers';
 import { MockCloud, bearerCookie, createCloudRuntime } from './cloud';
 import { SignService } from '../src/services/sign';
 import { WedService } from '../src/services/wed';
 import { RateService } from '../src/services/rate';
 import { GoldService } from '../src/services/gold';
 import { LiaoningService } from '../src/services/liaoning';
-import { SeckillService } from '../src/services/seckill';
+import { parseAtTime, SeckillService, waitUntil } from '../src/services/seckill';
 
 const NOW = Date.UTC(2026, 11, 31, 2, 0, 0) / 1000;
 
@@ -234,6 +234,7 @@ test('Wednesday service finishes direct tasks and builds final report', async ()
 });
 
 test('Wednesday seckill dry-run reads server time and session configuration', async () => {
+  const wednesdayNow = Date.UTC(2026, 11, 30, 2, 0, 0) / 1000;
   const cloud = new MockCloud((request) => {
     const url = parseUrl(request.url);
     bearerCookie(request);
@@ -243,7 +244,7 @@ test('Wednesday seckill dry-run reads server time and session configuration', as
         headers: {},
         body: JSON.stringify({
           code: '0',
-          data: { currentTime: NOW * 1000, rdStatus: 0 },
+          data: { currentTime: wednesdayNow * 1000, rdStatus: 0 },
         }),
       };
     }
@@ -254,7 +255,7 @@ test('Wednesday seckill dry-run reads server time and session configuration', as
         body: JSON.stringify({
           code: '0',
           data: {
-            seckillTime: [8],
+            seckillTime: [12],
             Seckillnfos: [{ name: '话费券', subTitle: '满10减2' }],
           },
         }),
@@ -262,15 +263,14 @@ test('Wednesday seckill dry-run reads server time and session configuration', as
     }
     throw new Error(`unexpected ${request.url}`);
   }, 'app-token');
-  const runtime = createCloudRuntime(cloud, { now: NOW });
+  const runtime = createCloudRuntime(cloud, { now: wednesdayNow });
   const { ctx } = createTestContext(runtime);
   const result = await new WedService(ctx).runSeckill(config(), {
     dryRun: true,
-    force: true,
-    at: '08:00:00',
   });
   assert.equal(result.rc, 0);
   assert.match(result.summary, /秒杀奖品: 话费券（满10减2）/);
+  assert.match(result.summary, /选定目标：2026-12-30 12:00:00/);
   assert.match(result.summary, /\[dry-run\] 不发抢购请求/);
 });
 
@@ -569,4 +569,19 @@ test('Liaoning service seeds JWT, completes browse task and draws prize', async 
   assert.match(result.summary, /浏览活动 完成（\+1 抽奖机会）/);
   assert.match(result.summary, /邀请好友.*需真实操作/);
   assert.match(result.summary, /中得 2元话费券（2元）/);
+});
+
+test('seckill rejects malformed --at values and non-finite wait targets', async () => {
+  assert.deepEqual(parseAtTime('09:05'), { hour: 9, minute: 5, second: 0 });
+  assert.deepEqual(parseAtTime('23:59:58'), { hour: 23, minute: 59, second: 58 });
+  for (const invalid of ['banana', '25:00', '12:99', '12:30:99', '12:30:45:00', '']) {
+    assert.throws(() => parseAtTime(invalid), /--at/, `expected rejection: ${invalid}`);
+  }
+  const runtime = new MockRuntime(() => response(200, {}));
+  const { ctx } = createTestContext(runtime);
+  await assert.rejects(
+    () => waitUntil(ctx, Number.NaN, null as never, ''),
+    /等待目标时间无效/,
+  );
+  assert.equal(runtime.transport.calls.length, 0);
 });

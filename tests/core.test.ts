@@ -101,9 +101,58 @@ test('explicit Cookie headers do not leak across redirect origins', async () => 
   assert.equal(runtime.transport.calls.length, 2);
 });
 
+test('Authorization headers are stripped on cross-origin redirects but kept on the same origin', async () => {
+  const runtime = new MockRuntime((request) => {
+    if (request.url === 'https://origin.example/start') {
+      assert.equal(header(request, 'authorization'), 'Bearer review-token');
+      assert.equal(header(request, 'proxy-authorization'), 'proxy-credential');
+      return response(302, '', { Location: '/same-origin' });
+    }
+    if (request.url === 'https://origin.example/same-origin') {
+      assert.equal(header(request, 'authorization'), 'Bearer review-token');
+      assert.equal(header(request, 'proxy-authorization'), 'proxy-credential');
+      return response(302, '', { Location: 'https://target.example/final' });
+    }
+    assert.equal(header(request, 'authorization'), '');
+    assert.equal(header(request, 'proxy-authorization'), '');
+    return response(200, 'ok');
+  });
+  const client = new HttpClient(runtime);
+  await client.get('https://origin.example/start', {
+    headers: {
+      Authorization: 'Bearer review-token',
+      'Proxy-Authorization': 'proxy-credential',
+    },
+  });
+  assert.equal(runtime.transport.calls.length, 3);
+});
+
+test('ambiguous redirect authorities are rejected before credentials can be forwarded', async () => {
+  for (const location of [
+    'https://evil.example\\@wx.10086.cn/final',
+    'https://127%2e0%2e0%2e1/final',
+  ]) {
+    const runtime = new MockRuntime((request) => {
+      assert.equal(request.url, 'https://wx.10086.cn/start');
+      assert.equal(header(request, 'authorization'), 'Bearer review-token');
+      return response(302, '', { Location: location });
+    });
+    const client = new HttpClient(runtime);
+    await assert.rejects(
+      () => client.get('https://wx.10086.cn/start', {
+        headers: { Authorization: 'Bearer review-token' },
+      }),
+      /主机部分包含不支持的字符/,
+    );
+    assert.equal(runtime.transport.calls.length, 1, location);
+  }
+});
+
 test('safe URL guard allows public HTTPS and rejects SSRF targets', () => {
   assert.doesNotThrow(() => assertSafeUrl('https://wx.10086.cn/a'));
   assert.doesNotThrow(() => assertSafeUrl('https://8.8.8.8/a'));
+  assert.doesNotThrow(() => assertSafeUrl('https://[2606:4700:4700::1111]/a'));
+  assert.doesNotThrow(() => assertSafeUrl('https://[::ffff:8.8.8.8]/a'));
   for (const url of [
     'http://wx.10086.cn/a',
     'https://localhost/a',
@@ -111,6 +160,21 @@ test('safe URL guard allows public HTTPS and rejects SSRF targets', () => {
     'https://10.0.0.1/a',
     'https://169.254.169.254/latest',
     'https://198.18.0.2/a',
+    'https://198.51.100.1/a',
+    'https://203.0.113.1/a',
+    'https://[2001:db8::1]/a',
+    'https://[2002:7f00:1::1]/a',
+    'https://[::ffff:127.0.0.1]/a',
+    'https://2130706433/a',
+    'https://0x7f000001/a',
+    'https://127.1/a',
+    'https://0177.0.0.1/a',
+    'https://127%2e0%2e0%2e1/a',
+    'https://%31%32%37.0.0.1/a',
+    'https://evil.example\\@wx.10086.cn/a',
+    'https://127。0。0。1/a',
+    'https://wx.10086.cn%2f@evil.example/a',
+    'https://localhost../a',
     '[::1]',
   ]) {
     const candidate = url.startsWith('[') ? `https://${url}/a` : url;
@@ -127,6 +191,8 @@ test('configuration precedence, redaction and account persistence are stable', (
     phone: '15100000000',
     app_token: 'secret-token',
     province_code: '731',
+    bark_url: 'https://api.day.app/bark-secret-key',
+    fee_session_cookie: 'file-cookie',
     session_template: { tel: '15100000000', xk: 'x' },
   };
   const cfg = new CheckinConfig(raw, {
@@ -134,10 +200,13 @@ test('configuration precedence, redaction and account persistence are stable', (
       CMCC_PHONE: '13800000000',
       CMCC_PROVINCE_CODE: '240',
       CMCC_SESSION_TEMPLATE: '{"tel":"13800000000"}',
+      CMCC_FEE_SESSION: 'env-cookie',
     },
   });
   assert.equal(cfg.phone, '13800000000');
   assert.equal(cfg.province_code, '240');
+  assert.equal(cfg.fee_prov_code, '240');
+  assert.equal(cfg.fee_session_cookie, 'file-cookie');
   assert.deepEqual(cfg.session_template, { tel: '13800000000' });
   assert.equal(cfg.tail(), '0000');
   assert.equal(accountFromConfig(raw), 'phone-0000');
@@ -146,6 +215,15 @@ test('configuration precedence, redaction and account persistence are stable', (
   assert.equal(masked.app_token, undefined);
   assert.equal(masked.app_token_configured, true);
   assert.match(masked.app_token_masked, /…/);
+  assert.equal(masked.bark_url, undefined);
+  assert.equal(masked.bark_url_configured, true);
+  assert.match(masked.bark_url_masked, /…/);
+  const envOnly = new CheckinConfig(
+    { phone: '15100000000', app_token: 'x', serverchan_sendkey: 'file-key' },
+    { env: { CMCC_FEE_SESSION: 'env-only', CMCC_SERVERCHAN_SENDKEY: '' } },
+  );
+  assert.equal(envOnly.fee_session_cookie, 'env-only');
+  assert.equal(envOnly.serverchan_sendkey, '');
 
   const store = new MemoryStore();
   const repo = new ConfigRepository(store);
@@ -171,7 +249,7 @@ test('formatting and Beijing time helpers follow deterministic rules', () => {
   assert.deepEqual(
     {
       date: formatCnDateTime(timestamp),
-      weekday: cnWeekday(timestamp * 1000),
+      weekday: cnWeekday(timestamp),
       hour: cnDateParts(timestamp).hour,
     },
     { date: '2026-12-31 08:00:00', weekday: 4, hour: 8 },
